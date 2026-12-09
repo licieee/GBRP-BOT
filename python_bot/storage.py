@@ -5,7 +5,7 @@ import hashlib
 import json
 import socket
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, BinaryIO, TypeVar
 
 from mysql.connector import ProgrammingError, errorcode
 from mysql.connector.aio import connect
@@ -14,6 +14,7 @@ from .config import DatabaseSettings
 
 T = TypeVar("T")
 State = dict[str, Any]
+ATTACHMENT_CHUNK = 1024 * 1024
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS gbrp_estado (
@@ -122,7 +123,7 @@ class MySQLStorage:
 
     async def update(
         self, mutate: Callable[[State], T], *, backup: str | None = None,
-        attachments: dict[str, bytes] | None = None,
+        attachments: dict[str, bytes | BinaryIO] | None = None,
     ) -> T:
         async with self._mutex:
             await self._connection.start_transaction()
@@ -136,7 +137,15 @@ class MySQLStorage:
                     state = decode_state(source)
                     value = mutate(state)
                     for key, content in (attachments or {}).items():
-                        await cursor.execute("INSERT INTO gbrp_anexos (id, payload) VALUES (%s, %s)", (key, content))
+                        insert_sql = "INSERT INTO gbrp_anexos (id, payload) VALUES (%s, %s)"
+                        if isinstance(content, bytes):
+                            await cursor.execute(insert_sql, (key, content))
+                        else:
+                            content.seek(0)
+                            index = 0
+                            while chunk := content.read(ATTACHMENT_CHUNK):
+                                await cursor.execute(insert_sql, (f"{key}:{index}", chunk))
+                                index += 1
                     if backup:
                         await cursor.execute(
                             "INSERT INTO gbrp_backups (motivo, payload) VALUES (%s, %s)",
@@ -163,6 +172,22 @@ class MySQLStorage:
             await cursor.execute("SELECT payload FROM gbrp_anexos WHERE id=%s", (key,))
             row = await cursor.fetchone()
             return bytes(row[0]) if row else None
+
+    async def copy_attachment_range(self, key: str, output: BinaryIO, start: int, end: int) -> bool:
+        """Copy the byte interval [start, end) of an attachment stored in chunks."""
+        if not 0 <= start < end:
+            raise ValueError("Intervalo de bytes inválido.")
+        async with self._mutex, await self._connection.cursor() as cursor:
+            for index in range(start // ATTACHMENT_CHUNK, (end - 1) // ATTACHMENT_CHUNK + 1):
+                await cursor.execute("SELECT payload FROM gbrp_anexos WHERE id=%s", (f"{key}:{index}",))
+                row = await cursor.fetchone()
+                offset = index * ATTACHMENT_CHUNK
+                low = max(start - offset, 0)
+                high = min(end - offset, ATTACHMENT_CHUNK)
+                if not row or len(row[0]) < high:
+                    return False
+                output.write(row[0][low:high])
+        return True
 
     async def remove_attachment(self, key: str) -> None:
         async with self._mutex, await self._connection.cursor() as cursor:
