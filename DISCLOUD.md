@@ -33,3 +33,12 @@ O ZIP do bot usa `main.py`, `python_bot/`, `requirements.txt` e
 python -m pip install -r requirements.txt
 python -m unittest discover -s python_bot/tests -v
 ```
+
+## Falha de resolução do host MySQL
+
+Se o log indicar `Name or service not known`, abra **Banco de dados →
+Visão geral → Conexão privada** e compare o campo **Host** com o hostname
+em `DATABASE_URL`. Use o valor exato exibido pelo painel. Em seguida,
+confirme que o banco está online, que a VLAN está ativa no aplicativo
+e que ambos estão no mesmo cluster. Depois de corrigir a variável,
+faça rebuild do app. O importador precisa dessa mesma rede privada.
