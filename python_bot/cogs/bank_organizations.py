@@ -5,7 +5,7 @@ from .bank_operations import (
     CONVERTING, cancel_conversion, company_access, company_for, faction_suspended, personal_account,
     request_dividend, start_conversion,
 )
-from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
+from .bank_ui import BankCard, DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import ECON_ADMIN, ENTREPRENEUR, FACTION, available, bank_history, cents, company_status, economy, funds, in_roles, ledger, locked, statement_file
 from .rg import CharacterError, mention_character
 from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
@@ -163,10 +163,11 @@ class OrganizationBank:
 
     async def faction_characters(self, i, *, choose=False):
         if not in_roles(i, {FACTION}):
+            reason = f"Para acessar a carteira pessoal, sua conta no Discord precisa do cargo <@&{FACTION}>."
             if in_roles(i, ECON_ADMIN):
-                return await notice(i, "Carteira pessoal indisponível",
-                                    "A consulta administrativa fica em **/painel banco staff → Carteiras de facção**.")
-            return await notice(i, "Acesso restrito", "Carteira exclusiva para membros de facções registradas.")
+                reason += "\n\n**Consulta administrativa**\nAbra **/painel banco staff → Carteiras de facção**."
+            card = BankCard(i.user.id, "Facções RP", "🎭 Carteira pessoal • cargo necessário", reason)
+            return await present(i, card, edit=True)
         state = await self.store.read()
         profiles = faction_profiles(state, i.user.id)
         wallets = [(slot, key, a) for slot, key, a in profiles if not a.get("carteiraFaccaoRemovidaEm")]

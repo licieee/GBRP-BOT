@@ -187,6 +187,8 @@ class FactionPanelsTests(unittest.IsolatedAsyncioTestCase):
         staff = self.faction_interaction(self.admin)
         await self.hub.faction_characters(staff)
         self.assertIn("/painel banco staff", texts(output(staff)))
+        self.assertIn(f"<@&{FACTION}>", texts(output(staff)))
+        self.assertEqual(output(staff).to_components()[0]["accent_color"], 0x753B4A)
         self.assertNotIn("Outro Titular", texts(output(staff)))
         dual = interaction(actor=OWNER, roles=(FACTION, self.admin))
         await self.hub.faction_characters(dual)
