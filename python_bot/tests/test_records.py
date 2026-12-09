@@ -7,6 +7,7 @@ import discord
 
 from python_bot.cogs.discipline import disciplinary_access, visible_history
 from python_bot.cogs.police import Police, PoliceModal, ROLES, fine_cents, police_access, record_for
+from python_bot.cogs.police_views import PoliceSession
 from python_bot.cogs.rg import CharacterError, PhotoFields, choose_slot, unique_cpf, unique_number, valid_birth
 from python_bot.cogs.rg_photo import slot_key
 from python_bot.config import GUILD_ID
@@ -26,7 +27,8 @@ def fixture_store():
 def interaction(roles):
     return SimpleNamespace(
         user=SimpleNamespace(id=OFFICER, roles=[SimpleNamespace(id=role) for role in roles]),
-        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()), edit_original_response=AsyncMock(),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: True),
+        edit_original_response=AsyncMock(),
         guild_id=GUILD_ID, channel_id=333333333333333333,
     )
 
@@ -60,11 +62,20 @@ class RecordsTests(unittest.IsolatedAsyncioTestCase):
         store, data = fixture_store()
         cog = Police(None, store)
         cog.try_publish = AsyncMock(return_value=True)
-        modal = PoliceModal(cog, str(OWNER), "RG-A", "multa")
+        session = PoliceSession(OFFICER, police_access)
+        modal = PoliceModal(cog, session, str(OWNER), "RG-A", "multa")
         modal.fields["descricao"]._value = "Infração de trânsito RP"
         modal.fields["situacao"]._value = "ativo"
         modal.amount._value = "250,25"
-        await modal.on_submit(interaction(list(ROLES)[:1]))
+        form = interaction(list(ROLES)[:1])
+        await modal.on_submit(form)
+        self.assertFalse(data["policial"]["registros"])
+        card = form.edit_original_response.await_args.kwargs["view"]
+        confirm = next(child for child in card.walk_children() if getattr(child, "label", None) == "Confirmar")
+        await confirm.callback(interaction(list(ROLES)[:1]))
+        with self.assertRaisesRegex(CharacterError, "encerrada"):
+            await confirm.callback(interaction(list(ROLES)[:1]))
+        self.assertEqual(len(data["policial"]["registros"]), 1)
         item, _ = record_for(data, "POL000001")
         self.assertEqual(item["uid"], str(OWNER))
         self.assertEqual(item["rg_numero"], "RG-A")

@@ -1,10 +1,45 @@
 """Company accounts and the separate event-credit wallet."""
 
-from .bank_operations import CONVERTING, cancel_conversion, company_access, company_for, request_dividend, start_conversion
+from ..presentation import display_time
+from .bank_operations import (
+    CONVERTING, cancel_conversion, company_access, company_for, faction_suspended, personal_account,
+    request_dividend, start_conversion,
+)
 from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
-from .economy import ECON_ADMIN, ENTREPRENEUR, FACTION, available, cents, company_status, economy, funds, in_roles, ledger, locked, statement_file
+from .economy import ECON_ADMIN, ENTREPRENEUR, FACTION, available, bank_history, cents, company_status, economy, funds, in_roles, ledger, locked, statement_file
 from .rg import CharacterError, mention_character
-from .rg_photo import slot_key, timestamp
+from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
+
+
+FACTION_STATUS = {
+    "processando": "Em andamento", "retido": "Retida", "aguardando_desbloqueio": "Aguardando desbloqueio",
+    "aguardando_empresa": "Aguardando liberação da empresa", "concluido": "Concluída",
+    "cancelado": "Cancelada", "cancelada": "Cancelada", "cancelada_exclusao_conta": "Cancelada",
+}
+FACTION_CREDITS = {
+    "assalto": "Recompensa de evento RP", "evento_faccao": "Crédito de evento RP",
+    "lavagem": "Conversão de créditos RP", "lavagem_parcela": "Parcela creditada no Banrisul",
+    "operacao_rp_cancelada": "Restituição de créditos RP",
+}
+
+
+def faction_profiles(state, owner):
+    entries = []
+    accounts = economy(state)["contas"]
+    for slot in (1, 2):
+        key = slot_key(owner, slot)
+        rg, a = state["rgs"].get(key), accounts.get(key)
+        if eligible(rg) and a and str(rg["numero"]) == str(a["rg"]):
+            entries.append((slot, key, a))
+    return entries
+
+
+def faction_jobs(e, key, account):
+    number = str(account["numero"])
+    cutoff = e.get("v38HistoryCutoff", {}).get(key) or 0
+    return [r for r in e["lavagens"].values() if str(r["uid"]) == key and (
+        str(r["conta"]) == number if r.get("conta") is not None else (r.get("inicio") or 0) >= cutoff
+    )]
 
 
 class OrganizationBank:
@@ -126,83 +161,189 @@ class OrganizationBank:
                                create, back=lambda j: self.company(j, cid))
         return self.form("Solicitar dividendos", (("valor", "Valor em R$", 25, 1),), prepare)
 
-    async def faction_characters(self, i, page=0):
-        if not in_roles(i, {FACTION} | ECON_ADMIN):
+    async def faction_characters(self, i, *, choose=False):
+        if not in_roles(i, {FACTION}):
+            if in_roles(i, ECON_ADMIN):
+                return await notice(i, "Carteira pessoal indisponível",
+                                    "A consulta administrativa fica em **/painel banco staff → Carteiras de facção**.")
             return await notice(i, "Acesso restrito", "Carteira exclusiva para membros de facções registradas.")
         state = await self.store.read()
-        accounts = economy(state)["contas"]
-        if not in_roles(i, {FACTION}):
-            return await self.staff_accounts(i, page, faction=True)
-        card = self.card(i, "Facções RP", "🎭 Selecione o personagem",
-                         "Créditos de eventos RP são registrados em uma carteira por personagem.", roles={FACTION})
-        for slot in (1, 2):
-            key = slot_key(i.user.id, slot)
-            row = accounts.get(key)
-            if row and not row.get("carteiraFaccaoRemovidaEm"):
-                card.button(f"Personagem {slot}", lambda j, k=key, n=str(row["numero"]): self.faction(j, k, n), emoji="🪪")
-        if in_roles(i, ECON_ADMIN):
-            card.button("Consultar carteiras", lambda j: self.staff_accounts(j, faction=True), emoji="🔍")
+        profiles = faction_profiles(state, i.user.id)
+        wallets = [(slot, key, a) for slot, key, a in profiles if not a.get("carteiraFaccaoRemovidaEm")]
+        if len(wallets) == 1 and not choose:
+            _, key, a = wallets[0]
+            return await self.faction(i, key, str(a["numero"]))
+        if not wallets:
+            if profiles:
+                body = "A administração removeu a carteira de facção vinculada ao seu personagem."
+            else:
+                body = "Vincule uma conta Banrisul ao seu RG aprovado pelo comando **/banco consultar**."
+            if in_roles(i, ECON_ADMIN):
+                body += "\nA área administrativa fica em **/painel banco staff → Carteiras de facção**."
+            card = self.card(i, "Facções RP", "🎭 Carteira pessoal indisponível", body, roles={FACTION})
+        else:
+            card = self.card(i, "Facções RP", "🎭 Selecione o personagem",
+                             "Escolha o personagem cuja carteira deseja consultar.", roles={FACTION})
+            for slot, key, a in wallets:
+                label = f"Personagem {slot} • {text_value(a.get('nome') or 'Cidadão', 55)}"
+                card.button(label, lambda j, k=key, n=str(a["numero"]): self.faction(j, k, n), emoji="🪪", style=PRIMARY)
+        card.button("Atualizar", self.faction_characters, emoji="🔄")
         await present(i, card, edit=True)
 
-    async def faction(self, i, key, number, page=0):
-        if not in_roles(i, {FACTION}):
-            raise CharacterError("Seu cargo de facção não está ativo.")
-        _, e, a = await self.personal_state(i, key, number)
+    def check_faction_account(self, actor, state, key, number):
+        self.require(actor, {FACTION})
+        if owner_and_slot(key)[0] != actor.user.id:
+            raise CharacterError("Esta carteira pertence a outro personagem.")
+        a = personal_account(state, key, number)
         if a.get("carteiraFaccaoRemovidaEm"):
             raise CharacterError("Carteira encerrada pela administração.")
-        rows, page, last = paginate([r for r in reversed(list(e["lavagens"].values()))
-                                     if str(r["uid"]) == key and str(r.get("conta", number)) == number], page, 8)
-        lines = [f"`{r['id']}` • **{str(r['status']).replace('_', ' ')}**\n"
-                 f"Processado `{funds(r.get('creditado', 0))}` de `{funds(r['liquido'])}`" for r in rows]
+        return a
+
+    async def faction(self, i, key, number):
+        self.require(i, {FACTION})
+        state = await self.store.read()
+        a = self.check_faction_account(i, state, key, number)
+        e = economy(state)
+        owner, slot = owner_and_slot(key)
+        jobs = faction_jobs(e, key, a)
+        active = [r for r in jobs if r.get("status") in CONVERTING]
         fee = e["config"].get("taxaLavagem", 15)
-        card = self.card(i, "Facções RP", "🎭 Carteira de facção",
-                         f"**{text_value(a['nome'])}** • {mention_character(key)}\n"
-                         f"Créditos de eventos (dinheiro sujo) `{funds(a.get('sujo', 0))}`\n"
-                         f"Saldo pessoal disponível `{funds(available(a))}` • Taxa `{fee}%`\n\n"
-                         f"## Operações RP\n" + ("\n".join(lines) or "Nenhuma conversão registrada.") +
-                         f"\n-# Página {page+1}/{last+1}", protocol=number, roles={FACTION})
+        suspended = faction_suspended(state, key, timestamp())
+        blocked = locked(a) or suspended
+        progress = "Nenhuma operação em andamento."
+        if active:
+            row = active[-1]
+            progress = (f"**{FACTION_STATUS.get(row['status'], 'Em andamento')}** • "
+                        f"`{funds(row.get('creditado') or 0)}` de `{funds(row['liquido'])}` creditados.")
+        card = self.card(i, "Facções RP", "🎭 Facções RP | Central Financeira", (
+            f"-# Área privada • Personagem {slot}\n"
+            f"**Personagem** {text_value(a.get('nome') or 'Cidadão')}\n"
+            f"**Dinheiro sujo RP disponível** `{funds(a.get('sujo') or 0)}`\n"
+            f"**Saldo limpo disponível no Banrisul** `{funds(available(a))}`\n"
+            f"**Situação** {'Suspensa no RP' if suspended else 'Bloqueada judicialmente' if locked(a) else 'Ativa'}\n\n"
+            f"## Operações financeiras RP\n{progress}"
+        ), roles={FACTION})
+
+        async def home(j):
+            await self.faction(j, key, number)
 
         async def prepare(j, fields):
             cid, amount = fields["empresa"].upper(), cents(fields["valor"])
+            current = await self.store.read()
+            live = self.check_faction_account(j, current, key, number)
+            if locked(live) or faction_suspended(current, key, timestamp()):
+                raise CharacterError("Esta carteira está bloqueada para novas operações.")
+            if amount > (live.get("sujo") or 0):
+                raise CharacterError("Créditos de facção insuficientes.")
+            current_fee = economy(current)["config"].get("taxaLavagem", 15)
 
-            def create(actor, state):
-                e = economy(state)
-                if e["config"].get("taxaLavagem", 15) != fee:
+            def create(actor, new_state):
+                self.check_faction_account(actor, new_state, key, number)
+                current_e = economy(new_state)
+                if current_e["config"].get("taxaLavagem", 15) != current_fee:
                     raise CharacterError("A taxa da carteira mudou. Atualize o painel.")
-                row = start_conversion(state, key, number, cid, amount, str(actor.user.id), timestamp())
-                return ledger(e, "operacao_rp_iniciada", key, 0, conta=number, operacao=row["id"],
+                row = start_conversion(new_state, key, number, cid, amount, str(actor.user.id), timestamp())
+                return ledger(current_e, "operacao_rp_iniciada", key, 0, conta=number, operacao=row["id"],
                               empresa=cid, motivo=f"Processamento RP de {funds(amount)}")
 
             await self.confirm(j, "Facções RP", "Confirmar conversão RP",
-                               f"Empresa `{cid}` • Créditos `{funds(amount)}` • Taxa {fee}%\n"
-                               f"Crédito estimado `{funds(amount*(100-fee)//100)}` em 3 etapas.",
-                               create, roles={FACTION}, back=lambda actor: self.faction(actor, key, number))
+                               f"Organização RP `{cid}` • Créditos `{funds(amount)}` • Taxa {current_fee}%\n"
+                               f"Crédito virtual previsto `{funds(amount * (100-current_fee)//100)}` em 3 etapas.",
+                               create, roles={FACTION}, back=home)
 
-        async def cancel(j, code):
-            def change(actor, state):
-                e = economy(state)
-                operation = e["lavagens"].get(code)
-                if not operation or str(operation["uid"]) != key or str(operation.get("conta", number)) != number:
-                    raise CharacterError("Operação de outra conta.")
-                return cancel_conversion(e, operation, timestamp(), str(actor.user.id))
+        if active:
+            card.button("Acompanhar operação", lambda j: self.faction_progress(j, key, number), emoji="⏳", style=PRIMARY)
+        else:
+            form = self.form("Conversão de créditos RP", (
+                ("empresa", "ID da empresa RP", 30, 4), ("valor", "Valor em créditos RP", 25, 1),
+            ), prepare, roles={FACTION})
 
-            await self.confirm(j, "Facções RP", "Cancelar processamento",
-                               f"Operação `{code}`. Os créditos das etapas pendentes voltam à carteira.",
-                               change, roles={FACTION}, destructive=True, back=lambda actor: self.faction(actor, key, number))
+            async def open_form(j):
+                data = await self.store.read()
+                current = self.check_faction_account(j, data, key, number)
+                if locked(current) or faction_suspended(data, key, timestamp()):
+                    raise CharacterError("Esta carteira está bloqueada para novas operações.")
+                if any(r.get("status") in CONVERTING for r in faction_jobs(economy(data), key, current)):
+                    raise CharacterError("Já existe uma operação em andamento. Atualize seu painel.")
+                await form(j)
+
+            card.button("Nova operação", open_form, emoji="💸", style=PRIMARY, disabled=blocked)
 
         async def instructions(j):
+            self.check_faction_account(j, await self.store.read(), key, number)
             help_card = self.card(j, "Facções RP", "📘 Créditos de eventos RP",
-                                  "As recompensas são registradas pela staff. Use o ID de uma empresa RP em que você "
-                                  "seja titular ou membro autorizado. Etapas pendentes ficam retidas durante bloqueios.", roles={FACTION})
-            help_card.button("Voltar", lambda actor: self.faction(actor, key, number), emoji="↩️")
+                                  f"As recompensas são registradas pela staff. A conversão usa apenas créditos internos do RP. "
+                                  f"A taxa atual neste painel é {fee}%. Use o ID de uma organização RP da qual você faça parte. "
+                                  "Etapas pendentes ficam retidas enquanto houver bloqueio ou suspensão.", roles={FACTION})
+            help_card.button("Voltar", home, emoji="↩️")
             await present(j, help_card, edit=True)
 
-        card.button("Converter créditos", self.form("Conversão de evento RP", (
-            ("empresa", "ID da empresa RP", 30, 4), ("valor", "Valor em créditos RP", 25, 1),
-        ), prepare, roles={FACTION}), emoji="🔄", style=PRIMARY, disabled=locked(a))
-        card.button("Instruções", instructions, emoji="📘")
-        actions = [(r["id"], r["id"], None) for r in rows if r["status"] in CONVERTING]
-        if actions:
-            card.select(actions, cancel, placeholder="Cancelar operação")
-        navigation(card, lambda j, p: self.faction(j, key, number, p), self.faction_characters, page, last)
+        card.button("Histórico", lambda j: self.faction_history(j, key, number), emoji="📜")
+        card.button("Instruções", instructions, emoji="ℹ️")
+        card.button("Atualizar", home, emoji="🔄")
+        if sum(not item.get("carteiraFaccaoRemovidaEm") for _, _, item in faction_profiles(state, owner)) > 1:
+            card.button("Trocar personagem", lambda j: self.faction_characters(j, choose=True), emoji="🪪")
+        await present(i, card, edit=True)
+
+    async def faction_progress(self, i, key, number):
+        state = await self.store.read()
+        a = self.check_faction_account(i, state, key, number)
+        e = economy(state)
+        active = [row for row in faction_jobs(e, key, a) if row.get("status") in CONVERTING]
+        row = active[-1] if active else None
+        body = "Nenhum processamento ativo. Consulte o histórico para ver os lançamentos."
+        if row:
+            name = text_value(row.get("empresaNome") or "Organização RP", 100)
+            body = (
+                f"**Organização** {name}\n**Início** {display_time(row.get('inicio'))}\n"
+                f"**Situação** {FACTION_STATUS.get(row['status'], 'Em andamento')}\n"
+                f"**Créditos em processamento** `{funds(row['valor'])}`\n"
+                f"**Crédito recebido** `{funds(row.get('creditado') or 0)}` de `{funds(row['liquido'])}`\n"
+                f"**Etapas concluídas** {row.get('parcelasPagas') or 0}/{row.get('totalParcelas') or 6}"
+            )
+        card = self.card(i, "Facções RP", "⏳ Acompanhar operação", body, roles={FACTION})
+        if row and not locked(a) and not faction_suspended(state, key, timestamp()):
+            code = row["id"]
+
+            async def cancel(j):
+                def change(actor, data):
+                    live = self.check_faction_account(actor, data, key, number)
+                    now = timestamp()
+                    if locked(live) or faction_suspended(data, key, now):
+                        raise CharacterError("Esta carteira está bloqueada para operações.")
+                    current_e = economy(data)
+                    operation = next((r for r in faction_jobs(current_e, key, live) if r["id"] == code), None)
+                    if not operation:
+                        raise CharacterError("Esta operação não pertence à carteira atual.")
+                    return cancel_conversion(current_e, operation, now, str(actor.user.id))
+
+                await self.confirm(j, "Facções RP", "Cancelar processamento",
+                                   "Os créditos das etapas pendentes voltam à mesma carteira.",
+                                   change, roles={FACTION}, destructive=True, back=lambda actor: self.faction(actor, key, number))
+
+            card.button("Cancelar operação", cancel, emoji="✖️", style=DANGER)
+        navigation(card, lambda j, _: self.faction_progress(j, key, number), lambda j: self.faction(j, key, number))
+        await present(i, card, edit=True)
+
+    async def faction_history(self, i, key, number, page=0):
+        state = await self.store.read()
+        a = self.check_faction_account(i, state, key, number)
+        e = economy(state)
+        jobs = [
+            (r.get("inicio") or 0, "Conversão de créditos RP", r["valor"], FACTION_STATUS.get(r.get("status"), "Registrada"))
+            for r in faction_jobs(e, key, a)
+        ]
+        entries = [
+            (r.get("em") or 0, FACTION_CREDITS[r["tipo"]], r["valor"], "Registrado")
+            for r in bank_history(e, key) if r["tipo"] in FACTION_CREDITS
+        ]
+        rows, page, last = paginate(sorted([*jobs, *entries], key=lambda r: r[0], reverse=True), page, 10)
+        lines = [f"**{label}** • `{funds(amount)}`\n-# {display_time(stamp)} • {status}"
+                 for stamp, label, amount, status in rows]
+        card = self.card(i, "Facções RP", "📜 Histórico da carteira", (
+            ("\n".join(lines) or "Ainda não há operações registradas nesta carteira.") +
+            f"\n-# Página {page+1}/{last+1}"
+        ), roles={FACTION})
+        navigation(card, lambda j, p: self.faction_history(j, key, number, p),
+                   lambda j: self.faction(j, key, number), page, last)
         await present(i, card, edit=True)

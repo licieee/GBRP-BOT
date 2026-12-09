@@ -1,5 +1,5 @@
 import asyncio
-import io
+import hashlib
 import logging
 import re
 import time
@@ -11,10 +11,13 @@ from discord.ext import commands, tasks
 
 from ..config import GUILD_ID
 from ..presentation import ACCENTS, display_time, embed_card
-from ..runtime_logging import LoggedModal, LoggedView
+from ..runtime_logging import LoggedModal
 from ..storage import MySQLStorage
-from .rg import CharacterError, SLOTS, choose_slot, mention_character
-from .rg_photo import eligible
+from .bank_ui import BankCard, DANGER, PRIMARY, SUCCESS, navigation, paginate, present, text_value
+from .economy import funds
+from .police_views import PoliceSession, character_documents, document_line, private_error, record_date
+from .rg import CharacterError, SLOTS, mention_character
+from .rg_photo import eligible, owner_and_slot, slot_key
 
 log = logging.getLogger(__name__)
 ROLES = frozenset({1529990606506692678, 1529988637956112574, 1529990696256405656, 1529990770491392091})
@@ -25,6 +28,13 @@ TYPES = {
 PUBLIC_CHANNELS = {"multa": 1572027842177405228, "prisao": 1572027860955439175}
 AUDIT_CHANNEL = 1572047204246356028
 SITUATIONS = {"ativo", "encerrado", "cancelado"}
+CATEGORIES = {
+    "ocorrencias": ("📋 Ocorrências e prisões", {"bo", "prisao"}),
+    "antecedentes": ("⚖️ Antecedentes", {"antecedente"}),
+    "multas": ("💵 Multas", {"multa"}),
+    "mandados": ("🚨 Mandados e procurados", {"mandado", "procurado"}),
+}
+ACTION_TITLES = {"edit": "Editar registro", "delete": "Excluir registro", "sync": "Sincronizar publicação"}
 
 
 def police_access(interaction):
@@ -41,22 +51,61 @@ def police_section(state):
     return section
 
 
-def record_for(state, code):
-    row = police_section(state)["registros"].get(code.strip().upper())
+def record_for(state, code, *, target=None):
+    row = police_section(state)["registros"].get(code)
     if not row:
-        raise CharacterError("Registro policial não encontrado. Use o código POL000001.")
+        raise CharacterError("Registro policial não encontrado. Atualize a seleção.")
     rg = state["rgs"].get(str(row["uid"]))
-    if not eligible(rg) or row["rg_numero"] != rg["numero"]:
+    if not eligible(rg) or str(row["rg_numero"]) != str(rg["numero"]):
         raise CharacterError("Registro de RG antigo; operação negada.")
+    if target and (str(row["uid"]), str(row["rg_numero"])) != target:
+        raise CharacterError("O registro não pertence ao personagem selecionado.")
     return row, rg
 
 
 def police_history(state, key, number):
     return sorted(
         [r for r in police_section(state)["registros"].values()
-         if str(r.get("uid")) == key and r.get("rg_numero") == number],
+         if str(r.get("uid")) == key and str(r.get("rg_numero")) == str(number)],
         key=lambda r: (r.get("criado_em") or 0, r.get("id") or ""), reverse=True,
     )
+
+
+def character_rg(state, key, number):
+    rg = state["rgs"].get(key)
+    if not eligible(rg) or str(rg["numero"]) != str(number):
+        raise CharacterError("O RG foi substituído ou está indisponível. Selecione o personagem novamente.")
+    return rg
+
+
+def fine_paid(row):
+    return row.get("tipo") == "multa" and bool(row.get("pago_em") or row.get("recibo"))
+
+
+def describe_record(row):
+    amount = row.get("valor_centavos")
+    details = [
+        f"**Tipo** {TYPES.get(row['tipo'], 'Registro legado')}",
+        f"**Situação** {'Paga' if fine_paid(row) else str(row.get('situacao') or '—').capitalize()}",
+        f"**Data** {display_time(row.get('criado_em'), milliseconds=False)}",
+        f"**Local** {text_value(row.get('local') or '—', 120)}",
+    ]
+    if row.get("autor_id"):
+        details.append(f"**Registrado por** <@{row['autor_id']}>")
+    if row.get("editor_id"):
+        details.append(f"**Última edição** <@{row['editor_id']}>")
+    if isinstance(amount, int) and amount > 0:
+        details.append(f"**Valor** `{funds(amount)}`")
+    details.append(f"\n## Descrição\n{discord.utils.escape_markdown(str(row.get('descricao') or '—'))[:1400]}")
+    if row.get("extra"):
+        details.append(f"\n## Detalhes adicionais\n{text_value(row['extra'], 390)}")
+    return "\n".join(details)
+
+
+def record_option(row):
+    label = f"{TYPES.get(row['tipo'], 'Registro legado')} • {record_date(row)} — "
+    description = " ".join(str(row.get("descricao") or "Sem descrição").split())
+    return str(row["id"]), (label + description)[:100], "Paga" if fine_paid(row) else row.get("situacao", "—")
 
 
 def fine_cents(value):
@@ -70,39 +119,40 @@ def fine_cents(value):
     return amount
 
 
-def public_embed(record, rg):
+def publication_markers(code):
+    digest = hashlib.blake2s(str(code).encode(), digest_size=8).digest()
+    limit = 2**31 - 2
+    first = int.from_bytes(digest[:4], "big") % limit + 1
+    second = int.from_bytes(digest[4:], "big") % limit + 1
+    return first, second if first != second else second + 1
+
+
+def public_record_card(record, rg):
     situation = str(record["situacao"]).lower()
-    status_label, colour = {
-        "ativo": ("🔵 ATIVO", None), "encerrado": ("🟢 ENCERRADO", ACCENTS["success"]),
-        "cancelado": ("⚪ CANCELADO", ACCENTS["neutral"]),
-    }.get(situation, (situation.upper(), None))
-    card = embed_card(
-        section="Registro policial", title=f"🚓 {TYPES[record['tipo']]} • RP", protocol=record["id"],
-        description=f"**Cidadão:** {discord.utils.escape_markdown(str(rg.get('nome') or '—')[:120])}",
-        colour=colour,
-    )
-    for name, value in (
-        ("📌 Situação", f"**{status_label}**"), ("🪪 Nº do RG", f"`{record['rg_numero']}`"),
-        ("📅 Registro", display_time(record.get("criado_em"), milliseconds=False)),
-    ):
-        card.add_field(name=name, value=value)
-    card.add_field(name="📋 Descrição", value=str(record.get("descricao") or "—")[:1024], inline=False)
-    for name, value in (
-        ("📍 Local", record.get("local")), ("🛡️ Registrado por", mention_character(str(record["autor_id"]))),
-    ):
-        card.add_field(name=name, value=str(value or "—")[:1024])
-    if record.get("valor_centavos"):
-        whole, fraction = divmod(record["valor_centavos"], 100)
-        card.add_field(name="💰 Multa", value=f"**R$ {whole},{fraction:02}**")
-    if record.get("extra"):
-        card.add_field(name="Informação adicional", value=str(record["extra"])[:1024], inline=False)
-    return card.set_footer(text=f"Gramado RP • {record['id']} • registro de personagem")
+    colour = {"encerrado": ACCENTS["success"], "cancelado": ACCENTS["neutral"]}.get(situation, 0x0759A1)
+    visible = {key: value for key, value in record.items() if key != "editor_id"}
+    card = BankCard(None, "Registro policial", f"🚓 {TYPES[record['tipo']]} • RP",
+                    f"**Cidadão** {text_value(rg.get('nome') or '—', 120)} • RG `{record['rg_numero']}`\n"
+                    + describe_record(visible), colour=colour)
+    # Discord component IDs are invisible in the message and recover its binding if the MySQL write fails.
+    card.container.id, card.footer.id = publication_markers(record["id"])
+    return card
+
+
+def matches_publication(message, code):
+    if any(f"• {code} •" in (embed.footer.text or "") for embed in message.embeds):
+        return True
+    first, second = publication_markers(code)
+    return any(component.type == discord.ComponentType.container and component.id == first and any(
+        child.type == discord.ComponentType.text_display and child.id == second for child in component.children
+    ) for component in message.components)
 
 
 class PoliceModal(LoggedModal):
-    def __init__(self, cog, key, number, kind, existing=None):
+    def __init__(self, cog, session, key, number, kind, existing=None, back=None):
         super().__init__(title=f"{'Editar' if existing else 'Registrar'} {TYPES[kind]}"[:45], timeout=300)
-        self.cog, self.key, self.number, self.kind, self.existing = cog, key, number, kind, existing
+        self.cog, self.session, self.key, self.number = cog, session, key, number
+        self.kind, self.existing, self.back = kind, existing, back
         prior = existing or {}
         self.fields = {}
         for field, label, limit, required in (
@@ -112,100 +162,55 @@ class PoliceModal(LoggedModal):
             ("situacao", "Situação: ativo, encerrado ou cancelado", 10, True),
         ):
             item = discord.ui.TextInput(
-                label=label, default=prior.get(field) or ("ativo" if field == "situacao" else None),
+                default=prior.get(field) or ("ativo" if field == "situacao" else None),
                 max_length=limit, required=required, min_length=8 if field == "descricao" else None,
                 style=discord.TextStyle.paragraph if limit > 100 else discord.TextStyle.short,
             )
             self.fields[field] = item
-            self.add_item(item)
+            self.add_item(discord.ui.Label(text=label, component=item))
         if kind == "multa":
             whole, frac = divmod(prior.get("valor_centavos") or 0, 100)
-            self.amount = discord.ui.TextInput(label="Valor da multa em R$", max_length=30,
-                                               default=f"{whole},{frac:02}" if whole or frac else None)
-            self.add_item(self.amount)
+            self.amount = discord.ui.TextInput(max_length=30, default=f"{whole},{frac:02}" if whole or frac else None)
+            self.add_item(discord.ui.Label(text="Valor da multa em R$", component=self.amount))
 
     async def on_submit(self, interaction):
-        if not await self.cog.allow(interaction):
-            return
         try:
+            self.session.check(interaction)
             data = {key: item.value.strip() for key, item in self.fields.items()}
             data["situacao"] = data["situacao"].lower()
             if data["situacao"] not in SITUATIONS or len(data["descricao"]) < 8:
                 raise CharacterError("Informe uma situação válida e uma descrição com pelo menos 8 caracteres.")
             if self.kind == "multa":
                 data["valor_centavos"] = fine_cents(self.amount.value)
+            if fine_paid(self.existing or {}) and (
+                data["situacao"] != self.existing["situacao"] or data["valor_centavos"] != self.existing.get("valor_centavos")
+            ):
+                raise CharacterError("O valor e a situação de uma multa paga precisam manter o recibo original.")
+            await self.cog.review_change(interaction, self.session, self.key, self.number, self.kind,
+                                         data, self.existing, self.back)
         except CharacterError as error:
-            return await interaction.response.send_message(str(error), ephemeral=True)
+            await private_error(interaction, str(error))
 
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        def mutate(state):
-            section = police_section(state)
-            rg = state["rgs"].get(self.key)
-            if not eligible(rg) or rg["numero"] != self.number:
-                raise CharacterError("O RG mudou durante o preenchimento.")
-            if self.existing:
-                row, _ = record_for(state, self.existing["id"])
-                if row != self.existing:
-                    raise CharacterError("Registro alterado. Abra o formulário novamente.")
-                row.update(data, atualizado_em=time.time())
-            else:
-                counter = section.get("proximo_id", 0) + 1
-                while f"POL{counter:06d}" in section["registros"]:
-                    counter += 1
-                code = f"POL{counter:06d}"
-                section["proximo_id"] = counter
-                row = {
-                    **data, "id": code, "tipo": self.kind, "uid": self.key,
-                    "rg_numero": self.number, "cpf": rg.get("cpf") or "",
-                    "autor_id": str(interaction.user.id), "criado_em": time.time(), "mensagem_id": None,
-                }
-                section["registros"][code] = row
-            self.cog.add_audit(state, interaction, "Registro atualizado" if self.existing else "Registro criado", row)
-            return row.copy()
+
+class PoliceDeleteReason(LoggedModal, title="Justificativa da exclusão"):
+    reason = discord.ui.TextInput(label="Justificativa", min_length=8, max_length=400,
+                                  style=discord.TextStyle.paragraph)
+
+    def __init__(self, cog, session, key, number, record, back):
+        super().__init__(timeout=300)
+        self.cog, self.session, self.key, self.number = cog, session, key, number
+        self.record, self.back = record, back
+
+    async def on_submit(self, interaction):
         try:
-            row = await self.cog.store.update(mutate)
+            self.session.check(interaction)
+            reason = self.reason.value.strip()
+            if len(reason) < 8:
+                raise CharacterError("Informe uma justificativa com pelo menos oito caracteres.")
+            await self.cog.review_change(interaction, self.session, self.key, self.number, self.record["tipo"],
+                                         {}, self.record, self.back, reason=reason)
         except CharacterError as error:
-            return await interaction.edit_original_response(content=str(error))
-        synced = await self.cog.try_publish(row["id"])
-        note = "" if synced else " A publicação ainda está pendente. Use /policial sincronizar."
-        await interaction.edit_original_response(content=f"Registro salvo como **{row['id']}**.{note}")
-
-
-class PoliceDelete(LoggedView):
-    def __init__(self, cog, user_id, record):
-        super().__init__(timeout=180)
-        self.cog, self.user_id, self.record = cog, user_id, record
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("Confirmação de outro usuário.", ephemeral=True)
-            return False
-        return await self.cog.allow(interaction)
-
-    @discord.ui.button(label="Confirmar exclusão", style=discord.ButtonStyle.danger)
-    async def confirm(self, interaction, _):
-        await interaction.response.defer()
-        def mutate(state):
-            row, _ = record_for(state, self.record["id"])
-            if row != self.record:
-                raise CharacterError("O registro foi alterado. Confira antes de excluir.")
-            section = police_section(state)
-            del section["registros"][row["id"]]
-            if row["tipo"] in PUBLIC_CHANNELS:
-                section["exclusoes_pendentes"].append({
-                    field: row[field] for field in ("id", "uid", "tipo", "mensagem_id") if field in row
-                })
-            self.cog.add_audit(state, interaction, "Registro excluído", row)
-        try:
-            async with self.cog.publish_lock:
-                await self.cog.store.update(mutate, backup="policial_excluir")
-        except CharacterError as error:
-            return await interaction.edit_original_response(content=str(error), view=None)
-        await interaction.edit_original_response(content=f"Registro **{self.record['id']}** excluído.", view=None)
-
-    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction, _):
-        await interaction.response.edit_message(content="Exclusão cancelada.", view=None)
+            await private_error(interaction, str(error))
 
 
 class Police(commands.Cog):
@@ -227,16 +232,16 @@ class Police(commands.Cog):
     async def allow(self, interaction):
         if police_access(interaction):
             return True
-        await interaction.response.send_message("Apenas PC, BM, PRF ou PF podem usar este sistema.", ephemeral=True)
+        await private_error(interaction, "Apenas PC, BM, PRF ou PF podem usar este sistema.")
         return False
 
     @staticmethod
-    def add_audit(state, interaction, action, record):
+    def add_audit(state, interaction, action, record, detail=None):
         police_section(state)["logs_pendentes"].append({
             "id": str(uuid4()), "quando": time.time(), "guild_id": str(GUILD_ID),
             "autor_id": str(interaction.user.id), "origem_canal_id": str(interaction.channel_id),
             "acao": action, "status": "Concluído", "alvo_id": str(record.get("uid") or ""),
-            "codigo": record.get("id"),
+            "codigo": record.get("id"), "detalhes": detail,
         })
 
     async def audit(self, interaction, action, record):
@@ -245,52 +250,35 @@ class Police(commands.Cog):
     @policial.command(name="consultar", description="Consulta histórico policial de um RG")
     @app_commands.choices(personagem=SLOTS)
     async def consult(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        if not await self.allow(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
-        state = await self.store.read()
-        try:
-            key = choose_slot(state["rgs"], pessoa.id, personagem)
-            rg = state["rgs"].get(key)
-            if not eligible(rg):
-                raise CharacterError("Este personagem não possui RG aprovado.")
-        except CharacterError as error:
-            return await interaction.edit_original_response(content=str(error))
-        rows = police_history(state, key, rg["numero"])
-        await self.audit(interaction, "Consulta de histórico policial", {"uid": key})
-        text = "\n\n".join(
-            f"{r['id']} — {TYPES.get(r['tipo'], r['tipo'])} ({r['situacao']})\n"
-            f"{r['descricao']}\nLocal: {r.get('local') or '—'}\nDetalhes: {r.get('extra') or '—'}\n"
-            f"Responsável: {r.get('autor_id') or '—'}"
-            for r in rows
-        )
-        card = embed_card(section="Registro policial", title="🚓 Histórico policial", description=(
-            f"{mention_character(key)} • {rg.get('nome', '—')}\n"
-            f"RG: `{rg['numero']}` • CPF RP: `{rg.get('cpf') or 'RG antigo'}`\n"
-            f"Total de registros: {len(rows)}"
-        ))
-        await interaction.edit_original_response(embed=card, attachments=[
-            discord.File(io.BytesIO(text.encode()), filename="historico-policial.txt")
-        ] if rows else [])
+        await self.open_character(interaction, pessoa.id, personagem, "consult")
+
+    @policial.command(name="registrar", description="Registra ocorrência policial")
+    @app_commands.choices(personagem=SLOTS, tipo=[app_commands.Choice(name=name, value=kind) for kind, name in TYPES.items()])
+    async def register(self, interaction: discord.Interaction, pessoa: discord.User, tipo: str, personagem: int | None = None):
+        await self.open_character(interaction, pessoa.id, personagem, "register", kind=tipo)
+
+    @policial.command(name="editar", description="Seleciona um registro policial para editar")
+    @app_commands.choices(personagem=SLOTS)
+    async def edit(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
+        await self.open_character(interaction, pessoa.id, personagem, "edit")
+
+    @policial.command(name="excluir", description="Seleciona um registro policial para excluir")
+    @app_commands.choices(personagem=SLOTS)
+    async def delete(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
+        await self.open_character(interaction, pessoa.id, personagem, "delete")
+
+    @policial.command(name="sincronizar", description="Sincroniza publicação de multa ou prisão")
+    @app_commands.choices(personagem=SLOTS)
+    async def synchronize(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
+        await self.open_character(interaction, pessoa.id, personagem, "sync")
 
     @policial.command(name="procurados", description="Lista procurados e mandados ativos")
     async def wanted(self, interaction: discord.Interaction):
         if not await self.allow(interaction):
             return
-        await interaction.response.defer(ephemeral=True)
-        state = await self.store.read()
-        rows = []
-        for r in police_section(state)["registros"].values():
-            rg = state["rgs"].get(str(r.get("uid")))
-            if (r.get("tipo") in {"mandado", "procurado"} and r.get("situacao") == "ativo" and
-                    eligible(rg) and rg["numero"] == r.get("rg_numero")):
-                rows.append(f"{mention_character(str(r['uid']))} — {r['id']} — {TYPES[r['tipo']]} — {r['descricao'][:80]}")
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self.audit(interaction, "Consulta de procurados", {})
-        if not rows:
-            return await interaction.edit_original_response(content="Não há procurados com registros ativos.")
-        await interaction.edit_original_response(content=f"🚨 {len(rows)} registro(s) ativo(s).", attachments=[
-            discord.File(io.BytesIO("\n".join(rows).encode()), filename="procurados_rp.txt"),
-        ])
+        await self.wanted_page(interaction, PoliceSession(interaction.user.id, police_access))
 
     @policial.command(name="financeiro", description="Comunicados e extratos autorizados PC/PF")
     async def financial(self, interaction: discord.Interaction):
@@ -300,91 +288,327 @@ class Police(commands.Cog):
             return await interaction.response.send_message("Central financeira indisponível.", ephemeral=True)
         await cog.police_panel(interaction)
 
-    @policial.command(name="registrar", description="Registra ocorrência policial")
-    @app_commands.choices(personagem=SLOTS, tipo=[app_commands.Choice(name=name, value=kind) for kind, name in TYPES.items()])
-    async def register(self, interaction: discord.Interaction, pessoa: discord.User, tipo: str, personagem: int | None = None):
+    async def open_character(self, interaction, owner, slot, action, *, kind=None):
         if not await self.allow(interaction):
             return
-        records = (await self.store.read())["rgs"]
-        try:
-            key = choose_slot(records, pessoa.id, personagem)
-            rg = records.get(key)
-            if not eligible(rg) or tipo not in TYPES:
-                raise CharacterError("RG aprovado ou tipo de ocorrência indisponível.")
-        except CharacterError as error:
-            return await interaction.response.send_message(str(error), ephemeral=True)
-        await interaction.response.send_modal(PoliceModal(self, key, rg["numero"], tipo))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        session = PoliceSession(interaction.user.id, police_access)
+        await self.choose_character(interaction, session, owner, action, slot=slot, kind=kind)
 
-    @policial.command(name="editar", description="Edita registro policial")
-    @app_commands.describe(codigo="Ex.: POL000001")
-    async def edit(self, interaction: discord.Interaction, codigo: str):
-        if not await self.allow(interaction):
-            return
-        try:
-            row, rg = record_for(await self.store.read(), codigo)
-            if row["tipo"] not in TYPES:
-                raise CharacterError("Tipo antigo de registro indisponível para edição.")
-        except CharacterError as error:
-            return await interaction.response.send_message(str(error), ephemeral=True)
-        await interaction.response.send_modal(PoliceModal(self, str(row["uid"]), rg["numero"], row["tipo"], row))
+    async def choose_character(self, i, session, owner, action, *, slot=None, kind=None):
+        session.check(i)
+        state = await self.store.read()
+        choices = [(num, slot_key(owner, num)) for num in (1, 2) if slot is None or slot == num]
+        profiles = [(num, key, state["rgs"][key]) for num, key in choices if eligible(state["rgs"].get(key))]
 
-    @policial.command(name="excluir", description="Exclui registro policial")
-    @app_commands.describe(codigo="Código do registro")
-    async def delete(self, interaction: discord.Interaction, codigo: str):
-        if not await self.allow(interaction):
-            return
-        try:
-            row, _ = record_for(await self.store.read(), codigo)
-        except CharacterError as error:
-            return await interaction.response.send_message(str(error), ephemeral=True)
-        await interaction.response.send_message(
-            f"Confirma a exclusão permanente de **{row['id']}**?",
-            view=PoliceDelete(self, interaction.user.id, row), ephemeral=True,
-        )
+        async def pick(j, selected_key, selected_rg):
+            session.check(j)
+            number = str(selected_rg["numero"])
+            if action == "consult":
+                current = await self.store.read()
+                character_rg(current, selected_key, number)
+                await self.audit(j, "Consulta de histórico policial", {"uid": selected_key})
+                return await self.overview(j, session, selected_key, number, switch if has_alternative else None)
+            if action == "register":
+                return await self.register_panel(j, session, selected_key, number, kind, switch if has_alternative else None)
+            await self.record_list(j, session, selected_key, number, action, 0, switch if has_alternative else None)
 
-    @policial.command(name="sincronizar", description="Sincroniza publicação de multa ou prisão")
-    @app_commands.describe(codigo="Código do registro")
-    async def synchronize(self, interaction: discord.Interaction, codigo: str):
-        if not await self.allow(interaction):
-            return
-        await interaction.response.defer(ephemeral=True)
+        async def switch(j):
+            await self.choose_character(j, session, owner, action, kind=kind)
+
+        has_alternative = all(eligible(state["rgs"].get(slot_key(owner, n))) for n in (1, 2))
+        if len(profiles) == 1:
+            _, key, rg = profiles[0]
+            return await pick(i, key, rg)
+        card = session.card(i, "🪪 Selecione o personagem",
+                            f"**Titular** <@{owner}>\n" +
+                            ("Escolha o RG que deseja acessar." if profiles else "Este personagem não possui RG aprovado."))
+        for num, key, rg in profiles:
+            label = f"Personagem {num} • {text_value(rg.get('nome') or 'Cidadão', 55)}"
+            card.button(label, lambda j, k=key, r=rg: pick(j, k, r), style=PRIMARY, emoji="🪪")
+        card.button("Atualizar", switch, emoji="🔄")
+        await present(i, card, edit=True)
+
+    async def overview(self, i, session, key, number, switch=None):
+        session.check(i)
+        state = await self.store.read()
+        rg = character_rg(state, key, number)
+        rows = police_history(state, key, number)
+        docs = character_documents(state, key, number)
+        count = {kind: sum(r.get("tipo") == kind for r in rows) for kind in TYPES}
+        active_warrants = sum(r["tipo"] in CATEGORIES["mandados"][1] and r.get("situacao") == "ativo" for r in rows)
+        fines = sum(r["tipo"] == "multa" and r.get("situacao") == "ativo" and not fine_paid(r) for r in rows)
+        member, slot = owner_and_slot(key)
+        reports = "\n".join(document_line(row) for row in docs[:5]) or "Nenhum documento vinculado."
+        if len(docs) > 5:
+            reports += f"\n-# Mais {len(docs) - 5} documento(s) na consulta completa."
+        card = session.card(i, "🚔 Sistema de Inteligência Policial", (
+            f"**Nome** {text_value(rg.get('nome') or 'Cidadão', 100)}\n**Titular** <@{member}> • Personagem {slot}\n"
+            f"**RG** `{number}`\n**Situação** "
+            f"{str(active_warrants) + ' registro(s) de mandado ou procurado ativo(s)' if active_warrants else 'Sem mandados ou procurados ativos'}\n\n"
+            f"## Registros policiais\nBoletins de ocorrência `{count['bo']}` • Antecedentes `{count['antecedente']}`\n"
+            f"Multas pendentes `{fines}` • Prisões registradas `{count['prisao']}`\n\n"
+            f"## Documentos\n{reports}"
+        ))
+
+        async def back(j):
+            await self.overview(j, session, key, number, switch)
+
+        for action, label, icon in (("ocorrencias", "Ocorrências", "📋"), ("antecedentes", "Antecedentes", "⚖️"),
+                                     ("multas", "Multas", "💵"), ("mandados", "Mandados", "🚨")):
+            card.button(label, lambda j, a=action: self.record_list(j, session, key, number, a, 0, back), emoji=icon)
+        card.button("Documentos", lambda j: self.documents(j, session, key, number, 0, back), emoji="🪪")
+        card.button("Atualizar", back, emoji="🔄")
+        if switch:
+            card.button("Trocar personagem", switch, emoji="👥")
+        await present(i, card, edit=True)
+
+    async def documents(self, i, session, key, number, page, back):
+        session.check(i)
+        state = await self.store.read()
+        character_rg(state, key, number)
+        docs, page, last = paginate(character_documents(state, key, number), page, 10)
+        lines = [document_line(doc, detailed=True) for doc in docs]
+        card = session.card(i, "🪪 Documentos do personagem",
+                            ("\n".join(lines) or "Nenhum documento vinculado.") + f"\n-# Página {page+1}/{last+1}")
+        navigation(card, lambda j, p: self.documents(j, session, key, number, p, back), back, page, last)
+        await present(i, card, edit=True)
+
+    async def register_panel(self, i, session, key, number, kind, back):
+        session.check(i)
+        rg = character_rg(await self.store.read(), key, number)
+        if kind not in TYPES:
+            raise CharacterError("Tipo de registro indisponível.")
+        card = session.card(i, "📝 Registrar ocorrência",
+                            f"**{text_value(rg.get('nome') or 'Cidadão')}** • {mention_character(key)}\n"
+                            f"RG `{number}` • {TYPES[kind]}")
+
+        async def open_form(j):
+            session.check(j)
+            character_rg(await self.store.read(), key, number)
+            await j.response.send_modal(PoliceModal(self, session, key, number, kind, back=back))
+        card.button("Preencher formulário", open_form, style=PRIMARY, emoji="📝")
+        if back:
+            card.button("Voltar", back, emoji="↩️")
+        await present(i, card, edit=True)
+
+    async def record_list(self, i, session, key, number, action, page, back):
+        session.check(i)
+        state = await self.store.read()
+        rg = character_rg(state, key, number)
+        rows = police_history(state, key, number)
+        if action in CATEGORIES:
+            rows = [r for r in rows if r["tipo"] in CATEGORIES[action][1]]
+        elif action == "sync":
+            rows = [r for r in rows if r["tipo"] in PUBLIC_CHANNELS]
+        elif action == "edit":
+            rows = [r for r in rows if r["tipo"] in TYPES]
+        page_rows, page, last = paginate(rows, page, 25)
+        title = ACTION_TITLES.get(action) or CATEGORIES[action][0]
+        card = session.card(i, title, (
+            f"**{text_value(rg.get('nome') or 'Cidadão')}** • {mention_character(key)} • RG `{number}`\n"
+            f"{f'{len(rows)} registro(s). Selecione pela data e descrição.' if rows else 'Nenhum registro disponível.'}\n"
+            f"-# Página {page+1}/{last+1}"
+        ))
+
+        async def list_back(j):
+            await self.record_list(j, session, key, number, action, page, back)
+
+        async def select(j, code):
+            session.check(j)
+            if not any(str(r["id"]) == code for r in page_rows):
+                raise CharacterError("Este registro não pertence à página selecionada.")
+            if action == "sync":
+                await j.response.defer(ephemeral=True, thinking=True)
+            row, _ = record_for(await self.store.read(), code, target=(key, number))
+            session.check(j)
+            if action == "edit":
+                if row["tipo"] not in TYPES:
+                    raise CharacterError("Este tipo de registro está disponível apenas para consulta e exclusão.")
+                await j.response.send_modal(PoliceModal(self, session, key, number, row["tipo"], row.copy(), list_back))
+            elif action == "delete":
+                await j.response.send_modal(PoliceDeleteReason(self, session, key, number, row.copy(), list_back))
+            elif action == "sync":
+                if row["tipo"] not in PUBLIC_CHANNELS:
+                    raise CharacterError("Somente multas e prisões possuem publicação.")
+                await self.audit(j, "Sincronização de publicação policial", row)
+                ok = await self.try_publish(code, target=(key, number))
+                result = session.card(j, "🔄 Sincronização", "Publicação sincronizada." if ok else "Publicação pendente.")
+                result.button("Voltar", list_back, emoji="↩️")
+                await present(j, result)
+            else:
+                await self.record_detail(j, session, row, list_back)
+
+        if page_rows:
+            card.select([record_option(r) for r in page_rows], select, placeholder="Selecione um registro")
+        navigation(card, lambda j, p: self.record_list(j, session, key, number, action, p, back), back, page, last)
+        await present(i, card, edit=True)
+
+    async def record_detail(self, i, session, row, back):
+        card = session.card(i, "📋 Registro policial", f"{mention_character(str(row['uid']))} • RG `{row['rg_numero']}`\n"
+                            + describe_record(row))
+        card.button("Voltar", back, emoji="↩️")
+        await present(i, card, edit=True)
+
+    async def wanted_page(self, i, session, page=0):
+        session.check(i)
+        state = await self.store.read()
+        rows = []
+        for row in police_section(state)["registros"].values():
+            rg = state["rgs"].get(str(row.get("uid")))
+            if (row.get("tipo") in CATEGORIES["mandados"][1] and row.get("situacao") == "ativo"
+                    and eligible(rg) and str(rg["numero"]) == str(row.get("rg_numero"))):
+                rows.append((row, rg))
+        rows.sort(key=lambda item: item[0].get("criado_em") or 0, reverse=True)
+        current, page, last = paginate(rows, page, 12)
+        lines = [f"**{text_value(rg.get('nome') or 'Cidadão')}** • {mention_character(str(row['uid']))} • {TYPES[row['tipo']]}"
+                 for row, rg in current]
+        card = session.card(i, "🚨 Procurados e mandados ativos", ("\n".join(lines) or "Nenhum registro ativo.") +
+                            f"\n-# Página {page+1}/{last+1}")
+
+        async def select(j, code):
+            session.check(j)
+            chosen = next((r for r, _ in current if str(r["id"]) == code), None)
+            if not chosen:
+                raise CharacterError("Registro fora da seleção.")
+            row, _ = record_for(await self.store.read(), code, target=(str(chosen["uid"]), str(chosen["rg_numero"])))
+            if row.get("situacao") != "ativo":
+                raise CharacterError("Este registro já foi encerrado. Atualize a lista.")
+            await self.record_detail(j, session, row, lambda k: self.wanted_page(k, session, page))
+
+        if current:
+            card.select([(row["id"], f"{text_value(rg.get('nome') or 'Cidadão', 45)} • {TYPES[row['tipo']]}",
+                          record_option(row)[1]) for row, rg in current], select, placeholder="Consultar registro ativo")
+        navigation(card, lambda j, p: self.wanted_page(j, session, p), page=page, last=last)
+        await present(i, card, edit=True)
+
+    async def review_change(self, i, session, key, number, kind, values, existing, back, *, reason=None):
+        session.check(i)
+        await i.response.defer(ephemeral=True, thinking=True)
+        state = await self.store.read()
+        rg = character_rg(state, key, number)
+        if existing:
+            self.current_version(state, existing, key, number)
+        row = {**(existing or {}), **values, "tipo": kind}
+        title = "🗑️ Confirmar exclusão" if reason else "📋 Confirmar edição" if existing else "📋 Confirmar registro"
+        text = f"**{text_value(rg.get('nome') or 'Cidadão')}** • {mention_character(key)} • RG `{number}`\n"
+        if reason:
+            text += f"**Justificativa da exclusão** {text_value(reason, 430)}\n\n"
+        card = session.card(i, title, text + describe_record(row))
+
+        async def confirm(j):
+            session.check(j)
+            if card.is_finished():
+                raise CharacterError("Esta confirmação já foi encerrada.")
+            card.stop()
+            await j.response.defer()
+            await self.save_change(j, session, key, number, kind, values, existing, back, reason=reason)
+
+        async def cancel(j):
+            session.check(j)
+            if card.is_finished():
+                raise CharacterError("Esta confirmação já foi encerrada.")
+            card.stop()
+            result = session.card(j, "Operação cancelada", "O histórico foi preservado.")
+            if back:
+                result.button("Voltar", back, emoji="↩️")
+            await present(j, result, edit=True)
+
+        card.button("Confirmar exclusão" if reason else "Confirmar", confirm, style=DANGER if reason else SUCCESS)
+        card.button("Cancelar", cancel)
+        await present(i, card)
+
+    @staticmethod
+    def current_version(state, existing, key, number):
+        row, _ = record_for(state, existing["id"], target=(key, number))
+        if {k: v for k, v in row.items() if k != "mensagem_id"} != {k: v for k, v in existing.items() if k != "mensagem_id"}:
+            raise CharacterError("O registro foi alterado. Atualize o painel e revise novamente.")
+        return row
+
+    async def save_change(self, i, session, key, number, kind, values, existing, back, *, reason=None):
+        session.check(i)
+
+        def mutate(state):
+            rg = character_rg(state, key, number)
+            section = police_section(state)
+            if existing:
+                row = self.current_version(state, existing, key, number)
+                if reason:
+                    del section["registros"][row["id"]]
+                    if row["tipo"] in PUBLIC_CHANNELS:
+                        section["exclusoes_pendentes"].append({
+                            field: row[field] for field in ("id", "uid", "tipo", "mensagem_id") if field in row
+                        })
+                    action = "Registro excluído"
+                else:
+                    row.update(values, atualizado_em=time.time(), editor_id=str(i.user.id))
+                    action = "Registro atualizado"
+            else:
+                counter = section.get("proximo_id", 0) + 1
+                while f"POL{counter:06d}" in section["registros"]:
+                    counter += 1
+                code = f"POL{counter:06d}"
+                section["proximo_id"] = counter
+                row = {**values, "id": code, "tipo": kind, "uid": key, "rg_numero": rg["numero"],
+                       "cpf": rg.get("cpf") or "", "autor_id": str(i.user.id), "criado_em": time.time(),
+                       "mensagem_id": None}
+                section["registros"][code] = row
+                action = "Registro criado"
+            self.add_audit(state, i, action, row, reason)
+            return row.copy()
+
         try:
-            row, _ = record_for(await self.store.read(), codigo)
+            async with self.publish_lock:
+                row = await self.store.update(mutate, backup="policial_excluir" if reason else None)
         except CharacterError as error:
-            return await interaction.edit_original_response(content=str(error))
-        await self.audit(interaction, "Sincronização de publicação policial", row)
-        if row["tipo"] not in PUBLIC_CHANNELS:
-            return await interaction.edit_original_response(content="Esse registro é privado e não usa canal.")
-        ok = await self.try_publish(row["id"])
-        await interaction.edit_original_response(content="Publicação sincronizada." if ok else "Publicação pendente.")
+            result = session.card(i, "Operação indisponível", str(error))
+        else:
+            synced = not reason and await self.try_publish(row["id"])
+            note = "Sua alteração aparece no histórico do personagem."
+            if reason and row["tipo"] in PUBLIC_CHANNELS:
+                note = "A publicação vinculada será removida do canal pela fila policial."
+            elif not reason and not synced:
+                note = "A publicação está pendente. Use /policial sincronizar para tentar de novo."
+            result = session.card(i, "Registro excluído" if reason else "✅ Registro salvo", note)
+        if back:
+            result.button("Voltar", back, emoji="↩️")
+
+        async def switch_history(j):
+            await self.choose_character(j, session, owner_and_slot(key)[0], "consult")
+
+        result.button("Abrir histórico", lambda j: self.overview(j, session, key, number, switch_history), emoji="📋")
+        await present(i, result)
 
     async def find_post(self, channel, row):
         if row.get("mensagem_id"):
             try:
-                return await channel.fetch_message(int(row["mensagem_id"]))
+                message = await channel.fetch_message(int(row["mensagem_id"]))
+                if message.author.id == self.bot.user.id:
+                    return message
             except discord.NotFound:
                 pass
         async for message in channel.history(limit=250):
-            if message.author.id == self.bot.user.id and any(
-                f"• {row['id']} •" in (embed.footer.text or "") for embed in message.embeds
-            ):
+            if message.author.id == self.bot.user.id and matches_publication(message, row["id"]):
                 return message
         return None
 
-    async def try_publish(self, code):
+    async def try_publish(self, code, *, target=None):
         async with self.publish_lock:
             try:
-                row, rg = record_for(await self.store.read(), code)
+                row, rg = record_for(await self.store.read(), code, target=target)
                 channel_id = PUBLIC_CHANNELS.get(row["tipo"])
                 if not channel_id:
                     return True
                 channel = await self.bot.fetch_channel(channel_id)
                 message = await self.find_post(channel, row)
-                card = public_embed(row, rg)
+                card = public_record_card(row, rg)
+                options = dict(view=card, allowed_mentions=discord.AllowedMentions.none())
                 if message:
-                    await message.edit(embed=card, allowed_mentions=discord.AllowedMentions.none())
+                    if not message.flags.components_v2:
+                        options.update(content=None, embeds=[], attachments=message.attachments)
+                    await message.edit(**options)
                 else:
-                    message = await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+                    message = await channel.send(nonce=code, **options)
 
                 def mark(state):
                     current, _ = record_for(state, code)

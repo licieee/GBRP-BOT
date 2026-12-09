@@ -207,7 +207,7 @@ def fines_for(state, key, number):
     return [
         row for row in state.get("policial", {}).get("registros", {}).values()
         if str(row.get("uid")) == key and str(row.get("rg_numero")) == str(number)
-        and row.get("tipo") == "multa" and row.get("situacao") == "ativo"
+        and row.get("tipo") == "multa" and row.get("situacao") == "ativo" and not (row.get("pago_em") or row.get("recibo"))
     ]
 
 

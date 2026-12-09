@@ -83,6 +83,24 @@ o log indicar “Importação concluída e confirmada byte a byte no MySQL”,
 reinicie o bot. Na inicialização, ele copia o snapshot para o estado
 de execução, caso ainda não exista um estado ativo.
 
+## Polícia e carteiras de facção
+
+Use `/policial consultar pessoa:@membro` para abrir o painel privado
+com ocorrências, multas, mandados, prisões e documentos do personagem.
+Editar, excluir e sincronizar usam a mesma seleção de membro e
+personagem. Os seletores mostram o tipo, a data e o motivo do registro.
+A exclusão exige justificativa e confirmação. As permissões policiais
+e autorizações financeiras permanecem vinculadas aos cargos configurados.
+
+Em `/faccao consultar`, cada membro autorizado acessa suas próprias
+carteiras. O histórico e o acompanhamento das operações pertencem ao
+personagem selecionado. A listagem administrativa fica em
+**/painel banco staff → Carteiras de facção**.
+
+Os painéis usam o MySQL ativo da Discloud. A atualização preserva os
+IDs internos e os vínculos existentes de publicação, sem exigir nova
+importação do snapshot.
+
 ## Comunicados oficiais
 
 Use `/comunicado criar canal:#comunicados` e, se quiser, anexe um banner
