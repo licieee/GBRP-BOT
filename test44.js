@@ -25,7 +25,7 @@ const expect=async(fn,re,name)=>{await assert.rejects(fn,re);check(true,name);};
 const prep=async(slot,cid,fields)=>{const i=ctx({kind:'modal',cid:`p38b${slot}:ACC${slot}:eco:${cid}`,fields});await bot.p38Dispatch(i,db,null,eco);return Object.values(data.economia.pendencias).at(-1);};
 const confirm=async(slot,p)=>bot.p38Dispatch(ctx({cid:`p38b${slot}:ACC${slot}:eco:pixok:${p.id}`}),db,null,eco);
 (async()=>{
- const u=bot.__load('util'),rg=bot.__load('rg'),dis=bot.__load('disciplina'),fs=require('node:fs');
+ const u=bot.__load('util'),rg=bot.__load('rg'),dis=bot.__load('disciplina');
  const png=Buffer.from('89504e470d0a1a0a00000000','hex');
  const a={url:'https://cdn.discordapp.com/ephemeral-attachments/123/456/a.png',size:png.length,name:'a.png'};
  global.fetch=async()=>({ok:true,body:[png]});
@@ -41,8 +41,7 @@ const confirm=async(slot,p)=>bot.p38Dispatch(ctx({cid:`p38b${slot}:ACC${slot}:ec
  const moderator='1529658692004479127';const draft=ctx({id:ADMIN,roles:[moderator],kind:'select',cid:`p41:${ADMIN}:qty:${A}`,vals:['2']});await dis.panelDispatch(draft);
  const upload=draft.modal.components.at(-1).component;check(upload.type===19&&upload.max_values===8&&upload.required,'Punição exige anexo múltiplo');
  const i=ctx({id:ADMIN,roles:[moderator],kind:'modal',cid:draft.modal.custom_id,fields:{motivo:'Violação de regras'}});i.fields.getUploadedFiles=()=>new Map([['a',a]]);await dis.modalHandler(i);
- const rec=Object.values(data.disciplina.rascunhos).at(-1);check(rec.evidencias[0].startsWith('arquivo:')&&i.payload.files.length===1&&fs.existsSync(i.payload.files[0].attachment),'Prova persistida e anexada à prévia');
+ const rec=Object.values(data.disciplina.rascunhos).at(-1);check(rec.evidencias[0].startsWith('arquivo:')&&i.payload.files.length===1&&i.payload.files[0].attachment.equals(png)&&db.readAttachment('prova:'+rec.evidencias[0].slice(8)).equals(png),'Prova persistida e anexada à prévia');
  const j=ctx({id:ADMIN,roles:[moderator],kind:'modal',cid:draft.modal.custom_id,fields:{motivo:'Violação de regras'}});j.fields.getUploadedFiles=()=>new Map();await expect(()=>dis.modalHandler(j),/Anexe/,'Prova obrigatória');
- fs.rmSync(require('node:path').join(db.BASE,'punicoes_provas'),{recursive:true,force:true});
  console.log('Total anexos:',n);
 })().catch(e=>{console.error(e);process.exitCode=1;});
