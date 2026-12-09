@@ -1,6 +1,10 @@
 import copy
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
+from mysql.connector import OperationalError
 
 from python_bot.cogs.rg_photo import DEADLINE_MS, RGPhoto, campaign_entry, owner_and_slot, slot_key
 from python_bot.cogs.ssu import SSU, parse_hours, tally
@@ -36,6 +40,35 @@ class CogTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse_hours("25:15"))
         self.assertIsNone(parse_hours("13 14 15 16"))
         self.assertEqual(tally(["13:00", "17:30"], [{0}, {0, 1}, {1}]), ([1, 1], 1))
+
+    async def test_ssu_republishes_deleted_announcement(self):
+        store = MemoryStore({"ssu": {"estado": "on", "mensagem_id": "123"}})
+        cog = SSU(None, store)
+        channel = SimpleNamespace(
+            send=AsyncMock(return_value=SimpleNamespace(id=456)),
+            fetch_message=AsyncMock(side_effect=discord.NotFound(Mock(status=404), "Unknown Message")),
+        )
+        cog.channel = AsyncMock(return_value=channel)
+        cog.clear_announcements = AsyncMock()
+        self.assertTrue(await cog.switch(True))
+        self.assertEqual(store.state["ssu"]["mensagem_id"], "456")
+        channel.send.assert_awaited_once()
+
+    async def test_ssu_keeps_announcement_if_lost_commit_was_saved(self):
+        store = MemoryStore({})
+        update = store.update
+
+        async def commit_then_disconnect(mutate):
+            await update(mutate)
+            raise OperationalError(errno=2013)
+
+        store.update = commit_then_disconnect
+        message = SimpleNamespace(id=456, delete=AsyncMock())
+        cog = SSU(None, store)
+        cog.channel = AsyncMock(return_value=SimpleNamespace(send=AsyncMock(return_value=message)))
+        self.assertTrue(await cog.switch(True))
+        self.assertEqual(store.state["ssu"]["mensagem_id"], "456")
+        message.delete.assert_not_awaited()
 
     async def test_expiry_removes_only_matching_unapproved_rg(self):
         owner = 111111111111111111
