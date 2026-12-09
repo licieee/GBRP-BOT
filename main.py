@@ -17,6 +17,7 @@ from python_bot.cogs.panels import Panels
 from python_bot.cogs.police import Police
 from python_bot.cogs.rg import RG
 from python_bot.cogs.rg_photo import RGPhoto
+from python_bot.cogs.rg_reminders import RGReminders
 from python_bot.cogs.ssu import SSU
 from python_bot.cogs.tickets import Tickets, SUPPORT
 from python_bot.cogs.whitelist import Whitelist
@@ -26,7 +27,7 @@ from python_bot.presentation import COMMUNITY
 from python_bot.runtime_logging import configure_logging, console_block, install_asyncio_logger, interaction_failure
 
 GUILD = discord.Object(id=GUILD_ID)
-COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents, FunctionalPublications, Economy, Casino, Announcements, Tickets, Panels)
+COGS = (RG, RGPhoto, RGReminders, SSU, Whitelist, Police, Discipline, Documents, FunctionalPublications, Economy, Casino, Announcements, Tickets, Panels)
 log = logging.getLogger("GBRP.Bot")
 
 
@@ -89,7 +90,7 @@ class GBRPBot(commands.Bot):
             message_content=True, guild_reactions=True, dm_reactions=True,
         )
         super().__init__(
-            command_prefix=commands.when_mentioned, intents=intents,
+            command_prefix=commands.when_mentioned_or("$"), intents=intents,
             help_command=None, allowed_mentions=discord.AllowedMentions.none(), tree_cls=GBRPCommandTree,
         )
         self.store = store

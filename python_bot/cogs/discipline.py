@@ -19,7 +19,7 @@ DISCIPLINE_ROLES = (
 ) | {1530234372370993355, 1518606544348909710, 1529658692004479127, 1529614749082456104, 1570076982635667476}
 TYPES = {
     "verbal": "Advertência verbal", "escrita": "Advertência escrita",
-    "suspensao": "Suspensão", "banimento": "Banimento permanente", "expulsao": "Expulsão temporária (legado)",
+    "suspensao": "Suspensão", "banimento": "Comunicado de banimento", "expulsao": "Expulsão temporária (legado)",
 }
 
 
@@ -50,6 +50,12 @@ def status(record):
     return {"erro": "Falha na aplicação", "preparando": "Em processamento"}.get(record.get("estado"), "Ativa")
 
 
+def penalty_label(record):
+    if record.get("tipo") == "banimento" and not record.get("duracaoMs"):
+        return "Banimento permanente (legado)"
+    return TYPES.get(record.get("tipo"), "Punição")
+
+
 def written_quantity(record):
     value = record.get("quantidade")
     return value if type(value) is int and 1 <= value <= 4 else 1
@@ -62,7 +68,7 @@ class HistoryView(LoggedView):
         if rows:
             options = [
                 discord.SelectOption(
-                    label=f"{record['id']} • {TYPES.get(record.get('tipo'), 'Punição')}"[:100],
+                    label=f"{record['id']} • {penalty_label(record)}"[:100],
                     description=str(record.get("motivo") or "—")[:100], value=str(record["id"]),
                 )
                 for record in rows
@@ -73,7 +79,7 @@ class HistoryView(LoggedView):
             self.add_item(select)
 
     async def interaction_check(self, interaction):
-        if interaction.user.id == self.viewer and disciplinary_access(interaction):
+        if interaction.user.id == self.viewer and management_access(interaction):
             return True
         await interaction.response.send_message("Histórico restrito à staff que abriu a consulta.", ephemeral=True)
         return False
@@ -108,6 +114,7 @@ class Discipline(commands.Cog):
     def __init__(self, bot: commands.Bot, store: MySQLStorage):
         self.bot, self.store = bot, store
         self.lock = asyncio.Lock()
+        self.duration_waiters = set()
 
     async def cog_load(self):
         self.reconcile.start()
@@ -124,7 +131,7 @@ class Discipline(commands.Cog):
             written_quantity(row) for row in rows if row.get("tipo") == "escrita"
             and row.get("estado") == "ativa" and not row.get("arquivada") and not row.get("revogada")
         )
-        lines = [f"**{record['id']}** — {TYPES.get(record.get('tipo'), 'Punição')} • {status(record)}" for record in current]
+        lines = [f"**{record['id']}** — {penalty_label(record)} • {status(record)}" for record in current]
         embed = embed_card(section="Registro disciplinar", title="Histórico Disciplinar", description=(
             f"**Jogador:** <@{owner}>\n**Advertências escritas ativas:** {active}/4\n"
             f"**Registros novos:** {len(rows)}\n**Advertências antigas:** {len(old)}\n\n"
@@ -153,7 +160,7 @@ class Discipline(commands.Cog):
     @app_commands.command(name="historico", description="Consultar histórico disciplinar (somente staff)")
     @app_commands.describe(pessoa="Selecione o jogador")
     async def history(self, interaction: discord.Interaction, pessoa: discord.User):
-        if not disciplinary_access(interaction):
+        if not management_access(interaction):
             return await interaction.response.send_message(
                 "Você não possui um cargo autorizado para o Sistema Disciplinar.", ephemeral=True,
             )
@@ -241,7 +248,7 @@ class Discipline(commands.Cog):
             LOG.info("[DISCIPLINA] Registrada %s | responsável=%s", row["id"], interaction.user.id)
             await self.publish_penalty(interaction.guild, row)
         await interaction.edit_original_response(
-            content="Punição registrada. Banimentos são executados manualmente pela staff."
+            content="Comunicado de banimento publicado."
             if row["tipo"] == "banimento" else "Punição registrada.",
             embed=punishment_card(row), view=None,
         )
@@ -422,13 +429,19 @@ def punishment_card(record, avatar=None):
     for name, value, inline in (
         ("🆔 ID da punição", f"`{record['id']}`", False),
         ("📌 Situação", f"**{label.upper()}**", True),
-        ("⚖️ Penalidade", TYPES.get(record.get("tipo"), "Punição"), True),
+        ("⚖️ Penalidade", penalty_label(record), True),
         ("📅 Aplicada em", display_time(record.get("criadoEm")), True),
         ("👤 Membro", f"<@{record.get('alvo')}>\nID: `{record.get('alvo')}`", True),
         ("🛡️ Responsável", f"<@{record.get('responsavel')}>", True),
         ("📋 Motivo", str(record.get("motivo") or "—")[:1000], False),
     ):
         card.add_field(name=name, value=value, inline=inline)
+    if record.get("tipo") == "banimento" and record.get("duracaoMs"):
+        card.add_field(name="⏳ Duração comunicada", value=f"**{record.get('duracao') or 'Temporário'}**")
+        if record.get("prazoEm"):
+            card.add_field(name="Prazo final", value=display_time(record["prazoEm"]))
+    if record.get("tipo") == "escrita":
+        card.add_field(name="📝 Quantidade", value=str(written_quantity(record)))
     if record.get("evidencias"):
         values = [f"[Visualizar prova {i}]({value})" if value.startswith(("http://", "https://"))
                   else f"Prova {i} • anexo do registro"
@@ -450,6 +463,34 @@ def evidence_type(blob):
         raise DisciplineError("Use PNG, JPG, GIF, WEBP, MP4 ou WEBM.") from None
 
 
+BAN_PRESETS = (1, 2, 3, 7)
+DAY_MS = 86_400_000
+DURATION_WORDS = {
+    "um": 1, "uma": 1, "dois": 2, "duas": 2, "três": 3, "tres": 3, "quatro": 4,
+    "cinco": 5, "seis": 6, "sete": 7, "oito": 8, "nove": 9, "dez": 10,
+}
+
+
+def ban_duration(text):
+    match = re.fullmatch(
+        r"([1-9][0-9]{0,3}|[a-zê]+)\s*(d|dias?|s|semanas?|m|m[eê]s|meses)",
+        text.strip().casefold(),
+    )
+    if not match:
+        raise DisciplineError("Use uma duração como 7d, 2s, 1m, 7 dias ou duas semanas.")
+    number, unit = match.groups()
+    amount = int(number) if number.isascii() and number.isdecimal() else DURATION_WORDS.get(number)
+    if not amount:
+        raise DisciplineError("Informe uma quantidade válida de dias, semanas ou meses.")
+    if unit.startswith("s"):
+        multiplier, singular, plural = 7, "semana", "semanas"
+    elif unit.startswith("m"):
+        multiplier, singular, plural = 30, "mês", "meses"
+    else:
+        multiplier, singular, plural = 1, "dia", "dias"
+    return amount * multiplier * DAY_MS, f"{amount} {singular if amount == 1 else plural}"
+
+
 class ApplyModal(LoggedModal):
     def __init__(self, cog, member, kind):
         super().__init__(title="Relatório disciplinar GBRP", timeout=300)
@@ -457,12 +498,25 @@ class ApplyModal(LoggedModal):
         self.reason = discord.ui.TextInput(max_length=700, min_length=8, style=discord.TextStyle.paragraph)
         self.add_item(discord.ui.Label(text="Infração e motivo", component=self.reason))
         self.extra = None
-        if kind in {"suspensao", "escrita"}:
+        self.selection = None
+        if kind == "suspensao":
             self.extra = discord.ui.TextInput(max_length=20)
-            self.add_item(discord.ui.Label(
-                text="Duração (ex.: 12 horas, 3 dias)" if kind == "suspensao" else "Quantidade de advertências (1 a 4)",
-                component=self.extra,
-            ))
+            self.add_item(discord.ui.Label(text="Duração (ex.: 12 horas, 3 dias)", component=self.extra))
+        elif kind == "escrita":
+            self.selection = discord.ui.Select(options=[
+                discord.SelectOption(label=str(amount), value=str(amount)) for amount in (1, 2, 3, 4)
+            ])
+            self.add_item(discord.ui.Label(text="Quantidade", component=self.selection))
+        elif kind == "banimento":
+            self.selection = discord.ui.Select(options=[
+                *(discord.SelectOption(label=f"{days} {'dia' if days == 1 else 'dias'}", value=str(days)) for days in BAN_PRESETS),
+                discord.SelectOption(label="Escolha quantos dias", value="personalizado"),
+            ])
+            self.add_item(discord.ui.Label(text="Duração do banimento", component=self.selection))
+            self.extra = discord.ui.TextInput(
+                required=False, max_length=40, placeholder="7d, 2s, 1m, 7 dias… ou digite no chat depois",
+            )
+            self.add_item(discord.ui.Label(text="Prazo personalizado (opcional)", component=self.extra))
         self.files = discord.ui.FileUpload(required=True, min_values=1, max_values=8)
         self.add_item(discord.ui.Label(text="Provas (imagens e vídeos, até 8 MB no total)", component=self.files))
 
@@ -479,7 +533,7 @@ class ApplyModal(LoggedModal):
         total = sum(item.size for item in self.files.values)
         if not 0 < total <= MAX_BYTES:
             raise DisciplineError("Anexe provas de até 8 MB no total.")
-        duration, quantity = 0, 1
+        duration, duration_label, quantity = 0, None, 1
         if self.kind == "suspensao":
             match = re.fullmatch(r"(\d{1,4})\s*(h|hora|horas|d|dia|dias)", self.extra.value.strip().lower())
             hours = int(match[1]) * (24 if match[2].startswith("d") else 1) if match else 0
@@ -487,10 +541,19 @@ class ApplyModal(LoggedModal):
                 raise DisciplineError("Informe entre 1 hora e 365 dias.")
             duration = hours * 3_600_000
         if self.kind == "escrita":
-            raw = self.extra.value.strip()
+            raw = next(iter(self.selection.values), "")
             if raw not in {"1", "2", "3", "4"}:
-                raise DisciplineError("A quantidade deve ser de 1 a 4.")
+                raise DisciplineError("Selecione uma quantidade de 1 a 4.")
             quantity = int(raw)
+        elif self.kind == "banimento":
+            raw = next(iter(self.selection.values), "")
+            if raw == "personalizado":
+                value = self.extra.value.strip() or await self.read_duration_in_chat(interaction)
+            elif raw in {str(days) for days in BAN_PRESETS}:
+                value = f"{raw}d"
+            else:
+                raise DisciplineError("Selecione a duração do banimento.")
+            duration, duration_label = ban_duration(value)
         proof = []
         for item in self.files.values:
             payload = await item.read()
@@ -502,8 +565,13 @@ class ApplyModal(LoggedModal):
             raise DisciplineError("Informe um motivo com pelo menos 8 caracteres.")
         expected = dict(alvo=str(self.member.id), tipo=self.kind, motivo=reason,
                         quantidade=quantity, duracaoMs=duration)
+        if duration_label:
+            expected["duracao"] = duration_label
         view = LoggedView(timeout=180)
-        button = discord.ui.Button(label="Confirmar punição", style=discord.ButtonStyle.danger)
+        button = discord.ui.Button(
+            label="Confirmar e publicar" if self.kind == "banimento" else "Confirmar punição",
+            style=discord.ButtonStyle.danger,
+        )
         owner = interaction.user.id
         async def confirm(i):
             if i.user.id != owner or not allowed_type(i, self.kind) or view.is_finished():
@@ -512,11 +580,52 @@ class ApplyModal(LoggedModal):
             await self.cog.confirm_penalty(i, expected, proof)
         button.callback = confirm
         view.add_item(button)
-        await interaction.edit_original_response(embed=embed_card(
-            section="Registro disciplinar", title="Confirmar punição",
+
+        async def cancel(i):
+            if i.user.id != owner or view.is_finished():
+                return await respond(i, "Confirmação indisponível.")
+            view.stop()
+            await i.response.edit_message(content="Publicação cancelada.", embed=None, view=None)
+
+        cancel_button = discord.ui.Button(label="Cancelar", style=discord.ButtonStyle.secondary)
+        cancel_button.callback = cancel
+        view.add_item(cancel_button)
+        detail = f"**Duração:** {duration_label}\n" if duration_label else (
+            f"**Quantidade:** {quantity}\n" if self.kind == "escrita" else ""
+        )
+        await interaction.edit_original_response(content=None, embed=embed_card(
+            section="Registro disciplinar", title="Confirmar publicação" if duration_label else "Confirmar punição",
             description=f"**Membro:** <@{self.member.id}>\n**Penalidade:** {TYPES[self.kind]}\n"
-                        f"**Motivo:** {expected['motivo']}\n**Provas anexadas:** {len(proof)}",
+                        f"{detail}**Motivo:** {expected['motivo']}\n**Provas anexadas:** {len(proof)}",
         ), view=view)
+
+    async def read_duration_in_chat(self, interaction):
+        key = interaction.user.id, interaction.channel_id
+        if key in self.cog.duration_waiters:
+            raise DisciplineError("Já há um comunicado aguardando sua duração neste canal.")
+        self.cog.duration_waiters.add(key)
+        try:
+            def same_channel(message):
+                if (message.author.id, message.channel.id) != key:
+                    return False
+                try:
+                    ban_duration(message.content)
+                except DisciplineError:
+                    return False
+                return True
+
+            waiter = asyncio.create_task(self.cog.bot.wait_for("message", check=same_channel, timeout=60))
+            try:
+                await respond(interaction, "Informe a duração neste chat em até 60 segundos. Ex.: `7d`, `2s` ou `1 mês`.")
+                message = await waiter
+            except TimeoutError:
+                raise DisciplineError("Tempo esgotado. Abra o formulário novamente para informar a duração.") from None
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+            return message.content
+        finally:
+            self.cog.duration_waiters.discard(key)
 
 
 class DisciplinePanel(LoggedView):
@@ -558,6 +667,21 @@ class DisciplinePanel(LoggedView):
         control.callback = member_selected
         view.add_item(control)
         await interaction.response.send_message("Escolha o membro para o novo registro.", view=view, ephemeral=True)
+
+    @discord.ui.button(label="Histórico de punições", emoji="📚", style=discord.ButtonStyle.secondary)
+    async def history(self, interaction, _):
+        view = LoggedView(timeout=300)
+        control = discord.ui.UserSelect(placeholder="Selecione o membro para consultar")
+
+        async def member_selected(i):
+            if i.user.id != self.owner or not management_access(i):
+                return await respond(i, "Histórico restrito à staff que abriu a consulta.")
+            await i.response.defer(ephemeral=True, thinking=True)
+            await self.cog.render(i, control.values[0].id, 0)
+
+        control.callback = member_selected
+        view.add_item(control)
+        await interaction.response.send_message("Selecione o membro cujo histórico deseja consultar.", view=view, ephemeral=True)
 
     @discord.ui.button(label="Revogar", style=discord.ButtonStyle.danger)
     async def revoke(self, interaction, _):

@@ -9,7 +9,7 @@ from uuid import uuid4
 import discord
 from discord.ext import commands
 
-from ..config import GUILD_ID
+from ..config import DEVELOPER_ID, GUILD_ID
 from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .discipline import DISCIPLINE_ROLES
@@ -21,7 +21,6 @@ from .whitelist import respond
 CATEGORY, SUPPORT, RATINGS, ARCHIVE = 1579370340969357472, 1529857773775360251, 1529645518471303259, 1579370630804017212
 SUPPORT_ROLES = {1531410769223221289, 1531410607939649568, 1531410484652408892}
 FOUNDER_ROLE = 1531425079920037988
-DEVELOPER_ID = 565556135722221589
 TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
 CLOSE_DELAY_MS = 5_000
 CLOSE_RETRY_MS = 30_000
