@@ -1,0 +1,8 @@
+GBRP V44 — ANEXOS DIRETOS
+1. Faça backup de bot.js, dados.json e rg_fotos; preserve também punicoes_provas nas próximas atualizações.
+2. Na configuração NODE_PACKAGES do Pterodactyl, garanta discord.js@14.25.1 ou superior (sugestão: discord.js@14.25.1). Preserve os outros pacotes existentes, inclusive json-bigint.
+3. Desligue o bot, substitua somente bot.js e inicie novamente. Não substitua dados.json.
+4. RG: anexe uma foto PNG/JPG/GIF/WEBP de até 8 MiB no segundo formulário. Na edição, deixar vazio mantém a foto antiga.
+5. Punições: anexe 1 a 8 imagens ou vídeos MP4/MOV/WEBM, até 8 MiB somados. As provas novas são armazenadas na pasta punicoes_provas, que deve ser incluída nos backups. Provas antigas por link continuam no histórico.
+6. O bot precisa de permissão para anexar arquivos nos canais de publicação e auditoria. As provas seguem os canais de publicação anteriores; não envie dados pessoais reais.
+Validação: node --check e 146 verificações de regressão, além de 8 testes simulados de anexos. Não testado no Discord real. Os testes incluídos usam mocks e não precisam ser executados na hospedagem.

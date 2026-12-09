@@ -1,0 +1,10 @@
+/node_modules/
+.env
+.env.*
+!.env.example
+/dados.json
+/dados.json.*
+/backups/
+/rg_fotos/
+/comunicados_midias/
+/punicoes_provas/
