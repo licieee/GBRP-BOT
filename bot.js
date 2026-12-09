@@ -1,10 +1,10 @@
 /**
- * GRAMADO BRASIL ROLEPLAY • NODE.JS 22 • ARQUIVO ÚNICO
+ * GRAMADO BRASIL ROLEPLAY • NODE.JS 22
  * Conversão de bot.py (Python discord.py) para discord.js 14.
  * Sistemas: whitelist, RG/CPF do RP, polícia, SSU, votações, painel admin.
  * NÃO cole o token aqui! Configure DISCORD_TOKEN no painel ou .env privado.
  * Para rodar: npm install && node bot.js
- * Salva dados.json na mesma pasta e mantém cópias em backups/.
+ * Persiste estado, anexos e backups no MySQL (DATABASE_URL).
  * As seções abaixo substituem os antigos módulos src/*.js.
  */
 'use strict';
@@ -161,7 +161,16 @@ __embeddedFactories['store'] = function (module, exports, require) {
         return d;
     }
     function parseFile(p) { return normalize(JSONbig.parse(fs.readFileSync(p, 'utf8'))); }
+    let runtime, mysqlText;
+    function startMysql() {
+        if (!process.env.DATABASE_URL)
+            throw Error('Configure DATABASE_URL para iniciar o bot.');
+        runtime = __externalRequire('./mysql-runtime');
+        mysqlText = runtime.start();
+        read(); // Valida o estado antes de registrar comandos.
+    }
     function read() {
+        if (runtime) return normalize(JSONbig.parse(mysqlText));
         try {
             return parseFile(DATA);
         }
@@ -193,6 +202,11 @@ __embeddedFactories['store'] = function (module, exports, require) {
         normalize(data);
         const text = JSONbig.stringify(data, null, 2);
         normalize(JSONbig.parse(text)); // garante que o que será gravado é legível
+        if (runtime) {
+            runtime.request('write', text);
+            mysqlText = text;
+            return;
+        }
         if (fs.existsSync(DATA)) {
             try {
                 parseFile(DATA);
@@ -213,6 +227,7 @@ __embeddedFactories['store'] = function (module, exports, require) {
     }
     function update(mutator) { const data = read(); const value = mutator(data); write(data); return value; }
     function backup(reason = 'manual') {
+        if (runtime) return runtime.request('backup', reason.replace(/[^a-z0-9_-]/gi, '').slice(0, 30));
         if (!fs.existsSync(DATA))
             return;
         try {
@@ -236,7 +251,27 @@ __embeddedFactories['store'] = function (module, exports, require) {
     catch (e) {
         console.error('Falha ao salvar erro:', e.message);
     } }
-    module.exports = { BASE, DATA, BACKUP, read, write, update, backup, failure, normalize };
+    function saveAttachment(id, content) {
+        if (runtime) return runtime.request('saveAttachment', id, content);
+        update(d => { (d.anexos ??= {})[id] = content.toString('base64'); });
+    }
+    function readAttachment(id) {
+        if (!id) return null;
+        const content = runtime ? runtime.request('readAttachment', id) : read().anexos?.[id];
+        return content == null ? null : Buffer.from(content, typeof content === 'string' ? 'base64' : undefined);
+    }
+    function removeAttachment(id) {
+        if (!id) return;
+        try {
+            if (runtime) runtime.request('removeAttachment', id);
+            else update(d => { if (d.anexos) delete d.anexos[id]; });
+        } catch (error) { console.warn('[anexos] Falha ao limpar anexo:', error.message); }
+    }
+    function exportState() {
+        return Buffer.from(runtime ? mysqlText : JSONbig.stringify(read(), null, 2));
+    }
+    module.exports = { BASE, DATA, BACKUP, read, write, update, backup, failure, normalize,
+        startMysql, saveAttachment, readAttachment, removeAttachment, exportState };
 };
 // =============================================================
 // SEÇÃO INTERNA: UTIL (antigo src/util.js)
@@ -729,7 +764,7 @@ __embeddedFactories['whitelist'] = function (module, exports, require) {
 // =============================================================
 __embeddedFactories['rg'] = function (module, exports, require) {
     'use strict';
-    const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+    const crypto = require('node:crypto');
     const { AttachmentBuilder, EmbedBuilder } = require('discord.js');
     const c = require('./config'), db = require('./store'), u = require('./util');
     const PAN = [u.row(u.button('rg_iniciar', 'Fazer RG', u.ButtonStyle.Primary, '🪪'))];
@@ -832,6 +867,7 @@ __embeddedFactories['rg'] = function (module, exports, require) {
     catch (e) {
         if (e.code === 10008) {
             db.update(d => delete d.rg_pendentes[uid]);
+            db.removeAttachment(req.fotoAnexo);
             return false;
         }
         return true;
@@ -929,7 +965,6 @@ __embeddedFactories['rg'] = function (module, exports, require) {
         db.update(d => d.rascunhos[i.user.id] = r);
         return r.modo === 'novo' ? submitNew(i, r, photo) : submitEdit(i, r, photo);
     }
-    const PHOTOS = path.join(db.BASE, 'rg_fotos');
     async function submitNew(i, r, photo) {
         return u.locked(`rgnovo:${i.user.id}`, async () => {
             if (db.read().rgs[i.user.id] || await pending(i, i.user.id))
@@ -944,28 +979,23 @@ __embeddedFactories['rg'] = function (module, exports, require) {
             const ch = await u.channel(i.client, c.RG_STAFF_CHANNEL_ID);
             const name = 'foto' + photo.ext;
             const em = rgEmbed(data, i.user.id, 'Novo pedido de RG').setImage(`attachment://${name}`).setFooter({ text: `ID: ${i.user.id}` });
-            const msg = await ch.send({ embeds: [em], files: [new AttachmentBuilder(photo.buffer, { name })], components: REVIEW, allowedMentions: { parse: [] } });
-            let filepath = null;
+            const photoId = 'rg:' + crypto.randomUUID();
+            db.saveAttachment(photoId, photo.buffer);
+            let msg;
             try {
-                fs.mkdirSync(PHOTOS, { recursive: true });
-                filepath = path.join(PHOTOS, `pedido_${i.user.id}${photo.ext}`);
-                fs.writeFileSync(filepath, photo.buffer);
-            }
-            catch (e) {
-                console.warn('Foto local não salva:', e.message);
-            }
-            try {
+                msg = await ch.send({ embeds: [em], files: [new AttachmentBuilder(photo.buffer, { name })], components: REVIEW, allowedMentions: { parse: [] } });
                 db.update(d => {
                     if (d.rgs[i.user.id] || d.rg_pendentes[i.user.id])
                         throw Error('RG já em análise.');
                     if (cpfTaken(d, data.cpf, i.user.id))
                         throw Error('CPF foi reservado por outro jogador.');
-                    d.rg_pendentes[i.user.id] = { msg_id: msg.id, dados: data, foto: name, arquivo: filepath };
+                    d.rg_pendentes[i.user.id] = { msg_id: msg.id, dados: data, foto: name, fotoAnexo: photoId };
                     delete d.rascunhos[i.user.id];
                 });
             }
             catch (e) {
-                await msg.delete().catch(() => { });
+                db.removeAttachment(photoId);
+                if (msg) await msg.delete().catch(() => { });
                 throw e;
             }
             return u.respond(i, '✅ **Pedido de RG enviado!** Aguarde a análise da staff.');
@@ -1033,9 +1063,9 @@ __embeddedFactories['rg'] = function (module, exports, require) {
         return null;
     }
     async function getPendingPhoto(i, msg, p) {
-        if (p.arquivo && fs.existsSync(p.arquivo))
-            return fs.readFileSync(p.arquivo);
-        // O caminho Windows antigo pode não existir no Linux; recuperar anexo do Discord.
+        const saved = db.readAttachment(p.fotoAnexo);
+        if (saved) return saved;
+        // Pedidos legados podem ter uma cópia no Discord.
         const a = msg.attachments?.first();
         if (a)
             return (await u.safeImageUrl(a.url)).buffer;
@@ -1067,7 +1097,7 @@ __embeddedFactories['rg'] = function (module, exports, require) {
                 const num = rg?.numero || generateRG(all);
                 if (rg?.numero)
                     publicMsg = await findPublic(i.client, num);
-                const row = { ...data, foto: pending.foto, numero: num, status: 'processando' };
+                const row = { ...data, foto: pending.foto, ...(pending.fotoAnexo ? { fotoAnexo: pending.fotoAnexo } : {}), numero: num, status: 'processando' };
                 db.update(d => {
                     if (String(d.rg_pendentes[uid]?.msg_id) !== String(msg.id))
                         throw Error('Pedido substituído');
@@ -1097,11 +1127,6 @@ __embeddedFactories['rg'] = function (module, exports, require) {
             db.update(d => { if (String(d.rg_pendentes[uid]?.msg_id) !== String(msg.id))
                 throw Error('Pedido substituído'); delete d.rg_pendentes[uid]; });
             const photoSaved = await publishApprovedStaff(i, msg, data, uid, photo, pending.foto, publicMsg);
-            if (pending.arquivo && fs.existsSync(pending.arquivo) && photoSaved)
-                try {
-                    fs.unlinkSync(pending.arquivo);
-                }
-                catch { }
             await __load('documentos').syncTarget(i,p38Owner(uid)).catch(e=>console.warn('[V41 RG aprovado]',e.message));
             const notified = await u.dm(i.client, uid, `Seu RG foi **aprovado**! Veja em ${u.link(i.guildId, publicMsg.channel.id, publicMsg.id)}`);
             const status = notified ? 'RG aprovado.' : 'RG aprovado, mas não consegui avisar o cidadão por DM.';
@@ -1214,11 +1239,7 @@ __embeddedFactories['rg'] = function (module, exports, require) {
             }
             db.update(d => { delete d.rg_pendentes[uid]; if (d.rgs[uid]?.status === 'processando')
                 delete d.rgs[uid]; });
-            if (p.arquivo && fs.existsSync(p.arquivo))
-                try {
-                    fs.unlinkSync(p.arquivo);
-                }
-                catch { }
+            db.removeAttachment(p.fotoAnexo);
             await resultMsg(msg, false, i.user.id, reason);
             await u.dm(i.client, uid, `Seu RG foi **negado**. Motivo: ${reason}\nVocê pode enviar um novo pedido pelo painel.`);
             return 'RG negado.';
@@ -1257,11 +1278,12 @@ __embeddedFactories['rg'] = function (module, exports, require) {
             if (!found.msg)
                 return u.respond(i, `A mensagem pública está ${found.status}. Edição cancelada para proteger dados.`);
             const msg = found.msg, priorEmbed = msg.embeds[0]?.toJSON(), priorAttachments = [...msg.attachments.values()];
-            let originalPhoto = null;
-            if (photo && priorAttachments.length) {
+            const storedPhoto = photo && db.readAttachment(old.fotoAnexo);
+            let originalPhoto = storedPhoto ? { buffer: storedPhoto, ext: old.foto?.match(/\.[a-z]+$/i)?.[0] || '.png' } : null;
+            if (photo && !originalPhoto && priorAttachments.length) {
                 // Salvar bytes antes da edição para recuperar a imagem se a gravação do JSON falhar.
                 const oldUrl = priorAttachments[0].url;
-                originalPhoto = await u.safeImageUrl(oldUrl);
+                originalPhoto = await u.safeImageUrl(oldUrl).catch(() => null);
             }
             const e = rgEmbed(newRG, uid);
             const options = { embeds: [e], allowedMentions: { parse: [] } };
@@ -1278,7 +1300,7 @@ __embeddedFactories['rg'] = function (module, exports, require) {
                 try {
                     const restore = { embeds: priorEmbed ? [priorEmbed] : [], allowedMentions: { parse: [] } };
                     if (photo && originalPhoto) {
-                        const name = priorAttachments[0].name || ('foto' + originalPhoto.ext);
+                        const name = priorAttachments[0]?.name || ('foto' + originalPhoto.ext);
                         const oldE = priorEmbed ? new EmbedBuilder(priorEmbed) : rgEmbed(old, uid);
                         oldE.setImage('attachment://' + name);
                         restore.embeds = [oldE];
@@ -1296,10 +1318,15 @@ __embeddedFactories['rg'] = function (module, exports, require) {
                     return false;
                 }
             }
+            if (photo) {
+                newRG.fotoAnexo = 'rg:' + crypto.randomUUID();
+                db.saveAttachment(newRG.fotoAnexo, photo.buffer);
+            }
             try {
                 await msg.edit(options);
             }
             catch (error) {
+                if (photo) db.removeAttachment(newRG.fotoAnexo);
                 await restoreOld();
                 throw Error('Falha ao atualizar a mensagem pública do RG. Dados preservados: ' + error.message);
             }
@@ -1315,9 +1342,11 @@ __embeddedFactories['rg'] = function (module, exports, require) {
                 });
             }
             catch (error) {
+                if (photo) db.removeAttachment(newRG.fotoAnexo);
                 await restoreOld();
                 throw error;
             }
+            if (photo) db.removeAttachment(old.fotoAnexo);
             // Compatibilidade com RGs antigos publicados como tópicos de fórum.
             let forumNote = '';
             if (old.thread_id && msg.channel?.edit && newRG.nome !== old.nome) {
@@ -1368,13 +1397,19 @@ __embeddedFactories['rg'] = function (module, exports, require) {
             if (reg.status === 'processando')
                 return u.respond(i, 'RG ainda em processamento.', false);
             const e = rgEmbed(reg, uid);
+            const photo = db.readAttachment(reg.fotoAnexo);
+            const files = [];
+            if (photo && /^foto\.(png|jpg|gif|webp)$/.test(reg.foto || '')) {
+                e.setImage('attachment://' + reg.foto);
+                files.push(new AttachmentBuilder(photo, { name: reg.foto }));
+            }
             const found = await locate(i.client, reg);
             if (found.msg) {
-                if (found.msg.attachments.size)
+                if (!files.length && found.msg.attachments.size)
                     e.setImage(found.msg.attachments.first().url);
                 u.field(e, 'Mensagem do RG', u.link(i.guildId, found.msg.channel.id, found.msg.id));
             }
-            return u.respond(i, { embeds: [e], allowedMentions: { parse: [] } }, false);
+            return u.respond(i, { embeds: [e], files, allowedMentions: { parse: [] } }, false);
         }
         if (!u.isStaff(i))
             return u.deny(i, 'staff');
@@ -2209,7 +2244,7 @@ __embeddedFactories['ssu'] = function (module, exports, require) {
 __embeddedFactories['admin'] = function (module, exports, require) {
     'use strict';
     const { AttachmentBuilder, EmbedBuilder, PermissionFlagsBits } = require('discord.js');
-    const fs = require('node:fs'), c = require('./config'), db = require('./store'), u = require('./util'), ssu = require('./ssu');
+    const c = require('./config'), db = require('./store'), u = require('./util'), ssu = require('./ssu');
     function adminRows() {
         const b = (id, t, emoji, style = u.ButtonStyle.Secondary) => u.button('gb_admin_' + id, t, style, emoji);
         return [
@@ -2346,9 +2381,7 @@ __embeddedFactories['admin'] = function (module, exports, require) {
         if (key === 'backup') {
             await u.defer(i);
             db.backup('painel_admin');
-            if (!fs.existsSync(db.DATA))
-                return u.respond(i, 'Ainda não existe dados.json para copiar.');
-            const data = fs.readFileSync(db.DATA);
+            const data = db.exportState();
             return u.respond(i, { content: '💾 Backup do estado atual do bot. Guarde em local seguro.', files: [new AttachmentBuilder(data, { name: 'backup_gramado.json' })] });
         }
         if (key === 'estatisticas') {
@@ -4947,21 +4980,26 @@ function parsePrazo(txt,tipo){
   if(!numero||numero*(emDias?24:1)>8760)throw Error('A duração deve ser de 1 hora até 365 dias.');
   return {descricao:`${numero} ${emDias?(numero===1?'dia':'dias'):(numero===1?'hora':'horas')}`,duracaoMs:numero*(emDias?86400000:3600000)};
 }
-const evFS=require('node:fs'),evPath=require('node:path');
-const EV_DIR=evPath.join(db.BASE,'punicoes_provas');
 const evLocal=x=>/^arquivo:[a-f0-9]{32}\.(png|jpg|gif|webp|mp4|mov|webm)$/.test(String(x));
 const evName=x=>x.slice(8);
-function evFiles(r){return (r.evidencias||[]).filter(evLocal).map(x=>({attachment:evPath.join(EV_DIR,evName(x)),name:evName(x)}));}
+function evFiles(record) {
+  return (record.evidencias||[]).filter(evLocal).flatMap(ref => {
+    const attachment = db.readAttachment('prova:' + evName(ref));
+    return attachment ? [{ attachment, name: evName(ref) }] : [];
+  });
+}
 async function evUpload(i){
  const files=u.uploaded(i,'provas');if(!files.length||files.length>8)throw Error('Anexe de 1 a 8 imagens ou vídeos.');
  if(files.reduce((sum,a)=>sum+a.size,0)>8*1024*1024)throw Error('As provas juntas devem ter até 8 MB.');
- const saved=[];try{evFS.mkdirSync(EV_DIR,{recursive:true});for(const a of files){
+ const saved=[];try{for(const a of files){
   const b=await u.downloadUpload(a);let ext=u.detectImage(b);
   if(!ext&&b.length>=12&&b.subarray(4,8).toString()==='ftyp')ext=/\.mov$/i.test(a.name||'')?'.mov':'.mp4';
   if(!ext&&b.subarray(0,4).equals(Buffer.from('1a45dfa3','hex')))ext='.webm';
   if(!ext)throw Error('Anexe imagens PNG/JPG/GIF/WEBP ou vídeos MP4/MOV/WEBM.');
-  const name=crypto.randomBytes(16).toString('hex')+ext;evFS.writeFileSync(evPath.join(EV_DIR,name),b,{flag:'wx',mode:0o600});saved.push('arquivo:'+name);
- }return saved;}catch(e){for(const x of saved)evFS.rmSync(evPath.join(EV_DIR,evName(x)),{force:true});throw e;}
+  const name=crypto.randomBytes(16).toString('hex')+ext;
+  db.saveAttachment('prova:'+name,b);
+  saved.push('arquivo:'+name);
+ }return saved;}catch(e){for(const x of saved)db.removeAttachment('prova:'+evName(x));throw e;}
 }
 function provasFrom(raw){
   const textos=String(raw||'').split(/[\s\n]+/).map(x=>x.trim()).filter(Boolean);
@@ -5317,9 +5355,9 @@ module.exports={commandDefinitions,command,button,select,modalHandler,tick,flush
 __embeddedFactories['comunicados'] = function(module, exports, require) {
     'use strict';
     const { SlashCommandBuilder, MessageFlags, PermissionFlagsBits, version } = require('discord.js');
-    const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+    const path = require('node:path'), crypto = require('node:crypto');
     const u = require('./util'), db = require('./store');
-    const drafts = new Map(), ttl = 30*60*1000, mediaDir = path.join(db.BASE,'comunicados_midias');
+    const drafts = new Map(), ttl = 30*60*1000;
     const V2 = 32768, EP = 64, MAX = 8*1024*1024;
     const id = () => crypto.randomBytes(8).toString('hex');
     const records = d => (d.comunicadosOficiais ??= {});
@@ -5418,14 +5456,18 @@ __embeddedFactories['comunicados'] = function(module, exports, require) {
     function readMedia(r) {
         if(!r.media) return null;
         if(!/^[a-f0-9]{16}\.(png|jpg|gif|webp)$/.test(r.media)) throw Error('Nome de arquivo de banner inválido.');
-        return {buffer:fs.readFileSync(path.join(mediaDir,r.media)),ext:path.extname(r.media)};
+        const buffer = db.readAttachment('comunicado:' + r.media);
+        return buffer ? {buffer, ext:path.extname(r.media)} : null;
     }
     function saveMedia(media) {
         if(!media) return null;
-        fs.mkdirSync(mediaDir,{recursive:true}); const name=id()+media.ext;
-        fs.writeFileSync(path.join(mediaDir,name),media.buffer,{flag:'wx'}); return name;
+        const name = id() + media.ext;
+        db.saveAttachment('comunicado:' + name, media.buffer);
+        return name;
     }
-    function removeMedia(name) { if(name&&/^[a-f0-9]{16}\.(png|jpg|gif|webp)$/.test(name)) try{fs.unlinkSync(path.join(mediaDir,name));}catch(e){if(e.code!=='ENOENT')console.warn('[comunicado] limpeza:',e.message);} }
+    function removeMedia(name) {
+        if (name && /^[a-f0-9]{16}\.(png|jpg|gif|webp)$/.test(name)) db.removeAttachment('comunicado:' + name);
+    }
     function findRecord(i,code) { const r=records(db.read())[code]; if(!r||r.guild!==i.guildId||r.deleted) throw Error('Comunicado não encontrado neste servidor.'); return r; }
     async function command(i) {
         access(i); const sub=i.options.getSubcommand();
@@ -5759,15 +5801,18 @@ function iniciarBot() {
         const { Client, GatewayIntentBits, Partials, SlashCommandBuilder, Events, PermissionFlagsBits } = require('discord.js');
         const c = require('./src/config'), db = require('./src/store'), u = require('./src/util');
         const whitelist = require('./src/whitelist'), rg = require('./src/rg'), police = require('./src/police'), ssu = require('./src/ssu'), admin = require('./src/admin'), economia = require('./src/economia'), disciplina = require('./src/disciplina'), comunicados = require('./src/comunicados');
+        const { createCampaign, DEADLINE } = __externalRequire('./rg-photo-campaign');
+        const campaign = createCampaign({ db, rg, u, config: c, p38Owner, p38Slot, p38Target, p38Option });
         const token = process.env.DISCORD_TOKEN;
         if (!token) {
-            console.error('❌ Configure DISCORD_TOKEN no painel da MagnoHost ou no arquivo .env privado.');
+            console.error('❌ Configure DISCORD_TOKEN no painel da Discloud ou no arquivo .env privado.');
             process.exit(1);
         }
         const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages, GatewayIntentBits.DirectMessages, GatewayIntentBits.MessageContent, GatewayIntentBits.GuildMessageReactions], partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User] });
         global.__gbrp_client = client;
         const restricted = cmd => cmd.setDefaultMemberPermissions(0n).setDMPermission(false);
         const commands = [
+            ...(campaign.isOpen() ? [campaign.definition(SlashCommandBuilder)] : []),
             restricted(new SlashCommandBuilder().setName('painel').setDescription('Painéis do Gramado Brasil Roleplay')
                 .addSubcommand(x => x.setName('whitelist').setDescription('Envia painel de whitelist (staff)').addAttachmentOption(o => o.setName('banner').setDescription('Imagem opcional')))
                 .addSubcommand(x => x.setName('adm').setDescription('Cria ou atualiza painel administrativo fixo'))
@@ -5898,20 +5943,23 @@ function iniciarBot() {
                 db.read();
                 db.backup('inicio');
                 const g = await client.guilds.fetch(G41);
-                await g.commands.set(definitions);
+                const registered = await g.commands.set(definitions.filter(command => command.name !== 'atualizar' || campaign.isOpen()));
+                campaign.setRegistration(registered.find(command => command.name === 'atualizar'));
                 await client.application.commands.set([]);
                 console.log('Comandos exclusivos do Gramado:', g.id);
                 await __load('documentos').syncGuild(g).catch(e=>console.error('[V41 funcionais]',e.message));
                 await verifyConfig();
             }
             catch (e) {
-                console.error('ERRO DE INICIALIZAÇÃO — confira dados.json, token, cargos e IDs:', e);
+                console.error('ERRO DE INICIALIZAÇÃO — confira MySQL, token, cargos e IDs:', e);
                 if (e.message?.includes('Dados JSON'))
                     process.exit(1);
             }
             readyOnce = true;
+            if (campaign.isOpen()) setTimeout(() => campaign.tick(client).catch(e => console.error('[atualizar rg]', e.message)), DEADLINE - Date.now()).unref();
             setInterval(async () => {
                 try {
+                    await campaign.tick(client).catch(e=>console.error('[atualizar rg]',e.message));
                     await ssu.scheduled(client);
                     await police.clearDeleted(client);
                     await police.flushLogs(client, 15);
@@ -5942,6 +5990,7 @@ function iniciarBot() {
                     }
                     return u.reply(i,'Este bot é exclusivo do Gramado Brasil Roleplay.');
                 }
+                if (!i.isChatInputCommand() && i.customId?.startsWith('rgfoto:')) { await campaign.review(i); return; }
                 if(!i.isChatInputCommand()&&i.customId?.startsWith('t42:')){await __load('tickets42').dispatch(i);return;}
                 if(!i.isChatInputCommand()&&i.customId?.startsWith('p41:')){await disciplina.panelDispatch(i);return;}
                 if(!i.isChatInputCommand()&&i.customId?.startsWith('f41:')){await __load('documentos').bindDispatch(i);return;}
@@ -5951,6 +6000,7 @@ function iniciarBot() {
                     // Distribuição explícita: /rg e /rg-editar não possuem subcomando.
                     // Não dependemos do valor retornado por interaction.reply() (que pode ser undefined).
                     const name = i.commandName;
+                    if (name === 'atualizar') { await campaign.submit(i); return; }
                     if (name === 'funcional') { await __load('documentos').funcional(i);return; }
                     if (name === 'painel' && i.options.getSubcommand(false)==='ticket') { await __load('tickets42').command(i);return; }
                     if (name === 'painel' && i.options.getSubcommand(false)==='punicao') { await disciplina.panel(i);return; }
@@ -6055,15 +6105,17 @@ function iniciarBot() {
         process.on('uncaughtException', e => { console.error('[uncaughtException]', e); process.exit(1); });
         for (const signal of ['SIGTERM', 'SIGINT'])
             process.once(signal, () => { console.log(`${signal}: encerrando bot`); client.destroy(); process.exit(0); });
-        // Valida o JSON antes de conectar: nunca inicie em cima de dados corrompidos.
+        // Valida o estado MySQL antes de conectar ao Discord.
         try {
-            db.read();
+            db.startMysql();
+            campaign.initialize();
+            campaign.expire();
         }
         catch (e) {
             console.error('❌ Inicialização cancelada para preservar dados:', e.message);
             process.exit(1);
         }
-        console.log('[GBRP] VERSÃO BANRISUL-BVG-V46-FUNCIONAIS-2026-12-08 + DISCIPLINAR-V4 | bot.js único ativo');
+        console.log('[GBRP] VERSÃO BANRISUL-BVG-V46-FUNCIONAIS-2026-12-08 + DISCIPLINAR-V4 | persistência MySQL');
         client.login(token).catch(e => { console.error('Discord recusou login. Confira DISCORD_TOKEN e intents:', e.message); process.exit(1); });
     })(__load);
 }
