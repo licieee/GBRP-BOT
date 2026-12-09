@@ -7,6 +7,7 @@ import socket
 from collections.abc import Callable
 from typing import Any, TypeVar
 
+from mysql.connector import ProgrammingError, errorcode
 from mysql.connector.aio import connect
 
 from .config import DatabaseSettings
@@ -84,12 +85,24 @@ class MySQLStorage:
             if row:
                 decode_state(row[0])
                 return
-            await cursor.execute(
-                "SELECT payload, sha256 FROM gbrp_v46_1_snapshot WHERE snapshot_id=1"
+            missing_snapshot = (
+                f"Snapshot inicial ausente no banco {self.settings.database}. "
+                "Execute o importador da pasta migration com o dados.json original e a mesma "
+                "DATABASE_URL do bot. Depois da confirmação, reinicie o bot."
             )
+            try:
+                await cursor.execute(
+                    "SELECT payload, sha256 FROM gbrp_v46_1_snapshot WHERE snapshot_id=1"
+                )
+            except ProgrammingError as error:
+                if error.errno == errorcode.ER_NO_SUCH_TABLE:
+                    raise RuntimeError(missing_snapshot) from None
+                raise
             snapshot = await cursor.fetchone()
-            if not snapshot or hashlib.sha256(snapshot[0]).digest() != snapshot[1]:
-                raise RuntimeError("Importe um snapshot V46.1 válido antes de iniciar o bot.")
+            if not snapshot:
+                raise RuntimeError(missing_snapshot)
+            if hashlib.sha256(snapshot[0]).digest() != snapshot[1]:
+                raise RuntimeError("O hash do snapshot inicial não confere. Verifique o backup com o importador.")
             decode_state(snapshot[0])
             await cursor.execute("INSERT INTO gbrp_estado (id, payload) VALUES (1, %s)", (snapshot[0],))
 
