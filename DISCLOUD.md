@@ -121,10 +121,14 @@ tradicionais. Ao editar um RG publicado em Components V2 ou aprovar sua
 nova foto, o bot publica a ficha clássica no mesmo canal e atualiza o
 vínculo do cadastro. A mensagem anterior aponta para a ficha atual.
 
-Se o seletor de fotos do celular travar, execute `/atualizar rg` sem
-preencher o campo de foto. Se houver dois personagens, selecione o correto.
-Na DM do bot, responda à mensagem de atualização com uma foto anexada em
-até 10 minutos. O envio vai para o mesmo canal privado de revisão.
+Execute `/atualizar rg` no servidor e selecione o personagem. O comando
+confirma em uma resposta privada e envia as instruções na DM. Envie uma
+única foto anexada na DM do bot, sem texto, em até 10 minutos. Se a DM
+estiver fechada, libere as mensagens diretas do servidor e repita o comando.
+Se estiver enviando provas de punição na mesma DM, use **Responder** na
+mensagem de atualização do RG. A foto vai para o canal privado de revisão.
+Os eventos de envio e falhas de validação aparecem com o prefixo
+`[RG FOTO]` no console da Discloud.
 
 Os cargos de administração e moderação informados para o GBRP podem
 usar as ações de painel, edição, verificação e revisão do módulo.
