@@ -12,7 +12,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     def test_python_keys_match_registered_cogs(self):
         self.assertEqual(python_command_keys(), {
             ("atualizar", "rg"), ("painel", "whitelist"), ("ssu", "on"),
-            ("ssu", "off"), ("votacao", "manual"), ("votacao", "cancelar"),
+            ("ssu", "off"), ("votacao", "manual"), ("votacao", "cancelar"), ("sessao",),
             ("funcional",), ("rg",), ("rg-editar",), ("rg-apagar",), ("rg-verificar",), ("painel-rg",), ("historico",),
             ("policial", "consultar"), ("policial", "editar"), ("policial", "excluir"),
             ("policial", "procurados"), ("policial", "registrar"), ("policial", "sincronizar"),

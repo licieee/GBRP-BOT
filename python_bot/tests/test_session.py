@@ -1,0 +1,158 @@
+import unittest
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import discord
+
+from python_bot.cogs.rg import CharacterError
+from python_bot.cogs.session import STAFF_ONLY, Session, poll_fields, weather
+from python_bot.config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, STAFF_ROLES, VOTE_CHANNEL
+
+POLL_INPUT = {"hora1": "19", "hora2": "20h30", "hora3": "21:30", "temperatura": "8,5"}
+
+
+class SessionTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = {"ssu": {"mensagem_id": "10"}, "votacao": {"atual": {"mensagem_id": "20"}}}
+        self.initial = deepcopy(self.state)
+        self.messages = {SSU_CHANNEL: {}, VOTE_CHANNEL: {}}
+        self.messages[SSU_CHANNEL][10] = SimpleNamespace(id=10, author=SimpleNamespace(id=100), embeds=[])
+        self.messages[VOTE_CHANNEL][20] = SimpleNamespace(id=20, author=SimpleNamespace(id=100), embeds=[])
+        self.channels = {id_: self.fake_channel(id_) for id_ in self.messages}
+        self.bot = SimpleNamespace(user=SimpleNamespace(id=100), get_channel=self.channels.get)
+        self.store = SimpleNamespace(read=self.read, update=self.update)
+        self.cog = Session(self.bot, self.store)
+
+    async def read(self):
+        return deepcopy(self.state)
+
+    async def update(self, mutate):
+        copy = deepcopy(self.state)
+        result = mutate(copy)
+        self.state = copy
+        return result
+
+    def fake_channel(self, channel_id):
+        messages = self.messages[channel_id]
+
+        async def send(**kwargs):
+            number = max(messages) + 1
+            message = SimpleNamespace(id=number, author=SimpleNamespace(id=100), embeds=[kwargs["embed"]])
+            messages[number] = message
+            return message
+
+        async def history(**kwargs):
+            for message in list(messages.values()):
+                yield message
+
+        def partial(message_id):
+            async def delete():
+                messages.pop(message_id)
+            return SimpleNamespace(delete=delete)
+
+        channel = Mock(spec=discord.TextChannel)
+        channel.guild = SimpleNamespace(id=GUILD_ID)
+        channel.history = history
+        channel.send = AsyncMock(side_effect=send)
+        channel.get_partial_message = Mock(side_effect=partial)
+        return channel
+
+    def interaction(self, *, staff=False, member_id=5, message=None):
+        return SimpleNamespace(
+            guild_id=GUILD_ID, channel_id=VOTE_CHANNEL, message=message,
+            user=SimpleNamespace(id=member_id, bot=False,
+                                 roles=[SimpleNamespace(id=next(iter(STAFF_ROLES)))] if staff else []),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock()),
+            edit_original_response=AsyncMock(),
+        )
+
+    async def test_staff_panel_denies_other_members_and_contains_all_controls(self):
+        denied = self.interaction(member_id=DEVELOPER_ID)
+        await Session.open_panel.callback(self.cog, denied)
+        denied.response.send_message.assert_awaited_once_with(STAFF_ONLY, ephemeral=True)
+        allowed = self.interaction(staff=True)
+        await Session.open_panel.callback(self.cog, allowed)
+        panel = allowed.response.send_message.await_args.kwargs["view"]
+        self.assertEqual(len(panel.children), 5)
+        self.assertFalse(await panel.interaction_check(denied))
+        await panel.open_poll.callback(allowed)
+        modal = allowed.response.send_modal.await_args.args[0]
+        self.assertEqual(set(modal.fields), {"hora1", "hora2", "hora3", "temperatura"})
+        await modal.callback(denied, POLL_INPUT)
+        denied.edit_original_response.assert_awaited_with(content=STAFF_ONLY)
+        self.assertEqual(self.state, self.initial)
+
+    async def test_open_vote_survives_restart_and_replaces_the_previous_vote_from_same_member(self):
+        staff = self.interaction(staff=True)
+        await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        call = self.channels[VOTE_CHANNEL].send.await_args.kwargs
+        self.assertEqual(call["content"], f"🔔 <@{DEVELOPER_ID}>")
+        self.assertEqual(call["allowed_mentions"].to_dict(), {"parse": [], "users": [DEVELOPER_ID]})
+        self.assertEqual([item.value for item in call["embed"].fields[:3]], ["**19:00**", "**20:30**", "**21:30**"])
+        self.assertIn("🥶", call["embed"].fields[3].value)
+        self.assertTrue(call["view"].is_persistent())
+        poll = self.messages[VOTE_CHANNEL][21]
+        self.cog = Session(self.bot, self.store)
+        await self.cog.ballot.children[0].callback(self.interaction(message=poll))
+        await self.cog.ballot.children[2].callback(self.interaction(message=poll))
+        await self.cog.ballot.children[2].callback(self.interaction(member_id=6, message=poll))
+        await self.cog.apply_action(staff, "resultado")
+        card = self.channels[VOTE_CHANNEL].send.await_args.kwargs["embed"]
+        self.assertEqual([field.value for field in card.fields[:3]],
+                         ["**19:00**\n0 voto(s)", "**20:30**\n0 voto(s)", "**21:30**\n2 voto(s)"])
+        self.assertIn("21:30", card.fields[-1].value)
+        self.assertNotIn(poll.id, self.messages[VOTE_CHANNEL])
+        old_vote = self.interaction(message=poll)
+        await self.cog.ballot.children[1].callback(old_vote)
+        self.assertIn("encerrada", old_vote.edit_original_response.await_args.kwargs["content"])
+
+    async def test_start_and_close_replace_only_test_announcements(self):
+        staff = self.interaction(staff=True)
+        await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        await self.cog.apply_action(staff, "online")
+        self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 22])
+        self.assertIn("Sessão iniciada", self.messages[VOTE_CHANNEL][22].embeds[0].title)
+        self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
+        self.assertEqual(self.channels[SSU_CHANNEL].send.await_args.kwargs["content"], f"🔔 <@{DEVELOPER_ID}>")
+        await self.cog.apply_action(staff, "offline")
+        self.assertEqual(list(self.messages[SSU_CHANNEL]), [10, 12])
+        self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 23])
+        self.assertIn("Sessão encerrada", self.messages[SSU_CHANNEL][12].embeds[0].title)
+        self.assertIn("Sessão offline", self.messages[VOTE_CHANNEL][23].embeds[0].title)
+        self.assertIn("em breve", self.messages[VOTE_CHANNEL][23].embeds[0].description)
+        self.assertEqual({key: self.state[key] for key in self.initial}, self.initial)
+
+    async def test_cancel_ends_the_poll_without_a_result(self):
+        staff = self.interaction(staff=True)
+        await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        await self.cog.apply_action(staff, "cancelada")
+        self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 22])
+        self.assertIn("Votação cancelada", self.messages[VOTE_CHANNEL][22].embeds[0].title)
+        self.assertNotIn("votacao", self.state["sessaoTeste"])
+        self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["view"])
+
+    async def test_restart_recovers_notice_sent_before_database_ack(self):
+        staff = self.interaction(staff=True)
+        original = self.update
+        async def fail_second_write(mutate):
+            if self.store.update.await_count == 2:
+                raise RuntimeError("database offline")
+            return await original(mutate)
+
+        self.store.update = AsyncMock(side_effect=fail_second_write)
+        with self.assertRaisesRegex(RuntimeError, "database offline"):
+            await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        self.store.update = original
+        restarted = Session(self.bot, self.store)
+        self.assertTrue(await restarted.sync())
+        self.channels[VOTE_CHANNEL].send.assert_awaited_once()
+        self.assertEqual(self.state["sessaoTeste"]["publicados"]["votacao"]["id"], "21")
+
+    def test_weather_and_exactly_one_hour_per_field(self):
+        for temperature, emoji in (("-2 °C", "❄️"), ("8,5", "🥶"), ("21.5", "🌤️"), ("32", "🔥")):
+            self.assertTrue(weather(temperature).startswith(emoji))
+        with self.assertRaises(CharacterError):
+            weather("NaN")
+        with self.assertRaises(CharacterError):
+            poll_fields({**POLL_INPUT, "hora1": "19 20", "hora2": "19"})
