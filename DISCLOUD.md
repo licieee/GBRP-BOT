@@ -121,6 +121,11 @@ tradicionais. Ao editar um RG publicado em Components V2 ou aprovar sua
 nova foto, o bot publica a ficha clássica no mesmo canal e atualiza o
 vínculo do cadastro. A mensagem anterior aponta para a ficha atual.
 
+Se o seletor de fotos do celular travar, execute `/atualizar rg` sem
+preencher o campo de foto. Se houver dois personagens, selecione o correto.
+Na DM do bot, responda à mensagem de atualização com uma foto anexada em
+até 10 minutos. O envio vai para o mesmo canal privado de revisão.
+
 Os cargos de administração e moderação informados para o GBRP podem
 usar as ações de painel, edição, verificação e revisão do módulo.
 A revisão continua no canal privado configurado. A exclusão mantém

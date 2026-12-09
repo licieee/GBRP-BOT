@@ -201,6 +201,9 @@ class Whitelist(commands.Cog):
     async def on_message(self, message):
         if message.guild or message.author.bot:
             return
+        rg_photo = self.bot.get_cog("RGPhoto")
+        if rg_photo and rg_photo.captures_upload(message):
+            return
         discipline = self.bot.get_cog("Discipline")
         if discipline and discipline.evidence.captures(message):
             return
