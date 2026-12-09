@@ -18,7 +18,7 @@ from .rg import CharacterError
 from .rg_photo import timestamp
 from .whitelist import respond
 
-CATEGORY, SUPPORT, RATINGS, ARCHIVE = 1579370340969357472, 1529857773775360251, 1529645518471303259, 1579370630804017212
+SUPPORT, RATINGS, ARCHIVE = 1529857773775360251, 1529645518471303259, 1579370630804017212
 SUPPORT_ROLES = {1531410769223221289, 1531410607939649568, 1531410484652408892}
 FOUNDER_ROLE = 1531425079920037988
 TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
@@ -26,8 +26,12 @@ CLOSE_DELAY_MS = 5_000
 CLOSE_RETRY_MS = 30_000
 CLOSE_JOB_BATCH = 10
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
-
-
+CATEGORY_CHANNELS = {
+    "denuncia": 1580243524643721437,
+    "apelacao": 1580243901200081078,
+    "tecnico": 1580244051444375552,
+    "outros": 1580244175490650232,
+}
 TICKET_COLOURS = {"denuncia": 0xF06469, "apelacao": 0xEDB858, "tecnico": 0x579EF5, "outros": 0x3ABDF1}
 CATEGORY_PREFIX = {"denuncia": "report", "apelacao": "apelacao", "tecnico": "suporte", "outros": "outros"}
 CATEGORY_GUIDE = {
@@ -232,9 +236,11 @@ class Tickets(commands.Cog):
         if interaction.guild_id != GUILD_ID or interaction.channel_id != SUPPORT or kind not in CATEGORIES:
             raise CharacterError("Painel de atendimento inválido.")
         guild = interaction.guild
-        category = guild.get_channel(CATEGORY)
+        category_id = CATEGORY_CHANNELS[kind]
+        category = guild.get_channel(category_id)
         if not isinstance(category, discord.CategoryChannel):
-            raise CharacterError("A categoria privada de tickets não está configurada.")
+            LOG.error("[TICKETS] Categoria do Discord indisponível | tipo=%s | categoria=%s", kind, category_id)
+            raise CharacterError(f"A categoria {CATEGORIES[kind]} está indisponível. Avise a staff.")
         async with self.lock:
             owner = str(interaction.user.id)
             row = await self.store.update(lambda state: reserve_ticket(state, owner, kind, reason))
