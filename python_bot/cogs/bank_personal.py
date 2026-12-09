@@ -4,7 +4,7 @@ from .bank_markets import (
     DAY, PRODUCTS, SCALE, apply_fixed, asset_inventory, cancel_order, coin_total, fixed_value,
     integer, markets, portfolio, qty_text, quantity, redeem_fixed, redemption_value, trade_coin, trade_shares,
 )
-from .bank_operations import pay_fine, personal_account, salary_cycle, salary_offer
+from .bank_operations import legacy_rg_binding, pay_fine, personal_account, repair_legacy_rg_binding, salary_cycle, salary_offer
 from .bank_ui import PRIMARY, SUCCESS, navigation, paginate, present, text_value
 from .economy import bank_history, cents, economy, fines_for, funds, locked, available, statement_file
 from .rg import CharacterError, mention_character
@@ -15,6 +15,10 @@ from ..presentation import display_time
 class PersonalBank:
     async def characters(self, interaction, *, edit=False):
         state = await self.store.read()
+        first = slot_key(interaction.user.id, 1)
+        if legacy_rg_binding(state, first):
+            await repair_legacy_rg_binding(self.store, state, first)
+            state = await self.store.read()
         e = economy(state)
         entries = []
         for slot in (1, 2):
@@ -23,16 +27,20 @@ class PersonalBank:
             if not eligible(rg):
                 continue
             a = e["contas"].get(key)
-            entries.append((key, a, text_value(rg.get("nome_completo") or rg.get("nome") or "Cidadão"), slot))
-        if len(entries) == 1 and entries[0][1] and not edit:
-            key, a, _, _ = entries[0]
+            linked = not a or str(a.get("rg")) == str(rg["numero"])
+            entries.append((key, a, text_value(rg.get("nome_completo") or rg.get("nome") or "Cidadão"), slot, linked))
+        if len(entries) == 1 and entries[0][1] and entries[0][4] and not edit:
+            key, a, _, _, _ = entries[0]
             return await self.personal(interaction, key, str(a["numero"]))
         body = "\n".join(f"**Personagem {slot} • {name}**\n" +
-                         (f"Conta `{a['numero']}`" if a else "Disponível para abrir conta")
-                         for _, a, name, slot in entries)
+                         (f"Conta `{a['numero']}`" if linked and a else
+                          "Conta vinculada a outro número de RG. Procure a administração." if a else "Disponível para abrir conta")
+                         for _, a, name, slot, linked in entries)
         card = self.card(interaction, "Banrisul RP", "🏦 Escolha o personagem",
                          body or "Você precisa de um RG aprovado para abrir uma conta.")
-        for key, a, _, slot in entries:
+        for key, a, _, slot, linked in entries:
+            if not linked:
+                continue
             if a:
                 async def access(i, key=key, number=str(a["numero"])):
                     await self.personal(i, key, number)
