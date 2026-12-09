@@ -9,9 +9,11 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, RG_DEADLINE, RG_REVIEW_CHANNEL, RG_REVIEW_ROLE
-from ..runtime_logging import LOG, LoggedModal, log_discord_failure
+from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
-from .rg_views import edit_card, identity_card, message_photo, rg_staff
+from .rg_views import (
+    identity_card, link_replacement, message_photo, publication_ids, rg_staff, update_publication,
+)
 
 log = logging.getLogger(__name__)
 DEADLINE_MS = int(RG_DEADLINE.timestamp() * 1000)
@@ -225,12 +227,14 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             if not channel or channel.permissions_for(interaction.guild.default_role).view_channel:
                 raise CampaignError("O canal de revisão de RG precisa estar disponível e ser privado.")
             card = rg_card(state["rgs"][key], key, "Atualização de foto do RG", image=f"attachment://{filename}")
-            card.controls(*(ReviewButton(action, key, request_id) for action in ("aprovar", "negar")))
+            view = LoggedView(timeout=None)
+            for action in ("aprovar", "negar"):
+                view.add_item(ReviewButton(action, key, request_id))
             await self.store.save_attachment(photo_id, content)
             message = None
             try:
                 message = await channel.send(
-                    file=discord.File(io.BytesIO(content), filename), view=card,
+                    file=discord.File(io.BytesIO(content), filename), embed=card, view=view,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
@@ -288,10 +292,12 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             await self.remove_attachment(old)
         decision = "aprovada" if approve else "declinada"
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
-            await edit_card(message, rg_card(
+            card = rg_card(
                 state["rgs"][key], key, "Atualização de foto do RG", image=message_photo(message),
                 decision=("Aprovado" if approve else "Negado", interaction.user.id, reason),
-            ))
+            )
+            replacement = await update_publication(message, card)
+            await link_replacement(message, replacement)
         owner, slot = owner_and_slot(key)
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             member = await self.bot.fetch_user(owner)
@@ -324,25 +330,46 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
 
     async def publish(self, key, entry):
         record = (await self.store.read())["rgs"].get(key)
+        message = replacement = None
         if record and record.get("fotoAnexo") == entry["photoId"] and record["numero"] == entry["numero"]:
-            channel_id = record.get("thread_id") or record.get("canal_id")
-            message_id = record.get("thread_id") or record.get("msg_id")
+            channel_id, message_id = publication_ids(record)
             if channel_id and message_id:
                 try:
                     channel = await self.bot.fetch_channel(int(channel_id))
                     message = await channel.fetch_message(int(message_id))
+                except discord.NotFound:
+                    pass
+                if message is not None:
                     content = await self.store.read_attachment(entry["photoId"])
                     if not content:
                         raise CampaignError("Foto aprovada ausente do banco.")
-                    card = rg_card(record, key, "🪪 Registro Geral", image="attachment://" + entry["filename"])
-                    await edit_card(message, card, attachments=[discord.File(io.BytesIO(content), entry["filename"])])
-                except discord.NotFound:
-                    pass
+                    card = rg_card(record, key, None, image="attachment://" + entry["filename"])
+                    replacement = await update_publication(
+                        message, card, attachments=[discord.File(io.BytesIO(content), entry["filename"])],
+                    )
+
+        moved = replacement is not None and replacement.id != message.id
 
         def published(data):
-            data["campanhaFotoRG"]["entries"][key]["publicar"] = False
+            current = data["campanhaFotoRG"]["entries"][key]
+            if current.get("photoId") != entry["photoId"]:
+                raise CampaignError("O pedido de foto mudou antes da publicação.")
+            if moved:
+                rg = data["rgs"].get(key)
+                if rg != record:
+                    raise CampaignError("O RG mudou antes da atualização da publicação.")
+                rg.update(canal_id=str(replacement.channel.id), msg_id=str(replacement.id))
+            current["publicar"] = False
 
-        await self.store.update(published)
+        try:
+            await self.store.update(published)
+        except Exception:
+            if moved:
+                with log_discord_failure(LOG, "Não foi possível remover a publicação substituta do RG."):
+                    await replacement.delete()
+            raise
+        if moved:
+            await link_replacement(message, replacement)
 
     @tasks.loop(seconds=15)
     async def campaign_clock(self):
