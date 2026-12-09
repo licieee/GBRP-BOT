@@ -1,8 +1,14 @@
 # GBRP em Python
 
 O ponto de entrada é `main.py`, com Python 3.12 e discord.py. Os cogs
-ficam em `python_bot/cogs/`. Esta versão inclui `/atualizar rg`,
-`/ssu`, `/votacao` e `/painel whitelist`.
+ficam em `python_bot/cogs/`. Esta versão inclui os comandos de RG, `/atualizar rg`,
+`/ssu`, `/votacao`, `/painel whitelist`, `/historico`, `/funcional`
+e os subcomandos policiais de consulta, registro, edição, exclusão,
+publicação e procurados.
+
+O log de inicialização mostra o carregamento de cada cog, erros com
+rastreamento e a lista final de cogs ativos. Como o bot não usa voz,
+um aviso sobre PyNaCl pode aparecer sem impedir a inicialização.
 
 A conversão ainda está incompleta. A inicialização sincroniza cada
 comando Python nos grupos totalmente implementados. Os comandos antigos
