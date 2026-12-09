@@ -116,9 +116,10 @@ HTTPS do banner aceita até 1.900 caracteres.
 
 ## Cartões de RG
 
-O painel de cadastro, as consultas, a revisão e as novas publicações
-de RG usam Components V2. Uma publicação antiga passa ao novo formato
-quando o RG é editado ou recebe uma foto aprovada.
+O cadastro, as consultas, a revisão e as publicações de RG usam embeds
+tradicionais. Ao editar um RG publicado em Components V2 ou aprovar sua
+nova foto, o bot publica a ficha clássica no mesmo canal e atualiza o
+vínculo do cadastro. A mensagem anterior aponta para a ficha atual.
 
 Os cargos de administração e moderação informados para o GBRP podem
 usar as ações de painel, edição, verificação e revisão do módulo.
