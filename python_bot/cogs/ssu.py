@@ -12,6 +12,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
+from ..presentation import embed_card
+from ..runtime_logging import LOG, log_discord_failure
 from ..storage import MySQLStorage
 
 log = logging.getLogger(__name__)
@@ -68,7 +70,7 @@ def online_message(on: bool) -> str:
 def vote_embed(choices: list[str], ends_at: int) -> discord.Embed:
     lines = "\n".join(f"{emoji}・{choice}" for emoji, choice in zip(EMOJIS, choices))
     local = datetime.fromtimestamp(ends_at, ZoneInfo("America/Sao_Paulo"))
-    card = discord.Embed(colour=0x5865F2, description=(
+    card = embed_card(section="Servidor e votação", colour=0x5865F2, description=(
         f"# {BRAZAO} VOTAÇÃO SSU {BRAZAO}\n\n"
         "📌・A próxima abertura do servidor já está sendo organizada, e queremos que a comunidade "
         "defina um horário em que permita a participação de todos vocês. Sua votação é essencial!\n\n"
@@ -137,7 +139,14 @@ class SSU(commands.Cog):
             if (await self.store.read()).get("ssu", {}).get("estado") == next_status:
                 return False
             channel = await self.channel(SSU_CHANNEL)
-            message = await channel.send(online_message(on), allowed_mentions=MENTIONS)
+            lines = online_message(on).splitlines()[1:]
+            card = embed_card(
+                section="Servidor e votação", title="📡 Servidor ativo" if on else "📡 Servidor desativado",
+                description="\n".join(line for line in lines if not line.startswith("🔔")).strip(),
+                colour=0x25AA78 if on else 0xEF5757,
+            )
+            card.add_field(name="Situação", value="🟢 Online" if on else "🔴 Offline")
+            message = await channel.send(content=PING, embed=card, allowed_mentions=MENTIONS)
 
             def remember(state):
                 saved = state.setdefault("ssu", {})
@@ -150,7 +159,7 @@ class SSU(commands.Cog):
             try:
                 await self.store.update(remember)
             except Exception:
-                with suppress(discord.HTTPException):
+                with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                     await message.delete()
                 raise
             await self.clear_announcements()
@@ -196,11 +205,11 @@ class SSU(commands.Cog):
             try:
                 await self.store.update(save)
             except Exception:
-                with suppress(discord.HTTPException):
+                with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                     await message.delete()
                 raise
             for emoji in EMOJIS[:len(choices)]:
-                with suppress(discord.HTTPException):
+                with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                     await message.add_reaction(emoji)
 
     async def clear_vote(self, vote):
@@ -266,10 +275,10 @@ class SSU(commands.Cog):
         if duplicates:
             summary += f"\n⚠️ {duplicates} pessoa(s) votaram em mais de uma opção e foram ignoradas."
         lines = "\n".join(f"{emoji}・{choice} — **{count}** voto(s)" for emoji, choice, count in zip(emojis, choices, votes))
-        result = discord.Embed(title="📊 Resultado da votação", colour=0xFFCC33, description=lines + "\n\n" + summary)
+        result = embed_card(section="Servidor e votação", title="📊 Resultado da votação", colour=0xFFCC33, description=lines + "\n\n" + summary)
         result.set_footer(text=f"Votação ID: {vote['mensagem_id']}")
         if message.embeds:
-            with suppress(discord.HTTPException):
+            with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                 await message.edit(embed=message.embeds[0].copy().set_footer(text="Votação encerrada"))
         posted = await channel.send(embed=result, allowed_mentions=discord.AllowedMentions.none())
         await self.store.update(lambda state: state["votacao"]["atual"].update(resultado_id=str(posted.id)))
@@ -288,7 +297,7 @@ class SSU(commands.Cog):
             old = [emoji for emoji in valid if emoji != pick] if pick in valid else [payload.emoji]
             message = channel.get_partial_message(payload.message_id)
             for emoji in old:
-                with suppress(discord.HTTPException):
+                with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                     await message.remove_reaction(emoji, payload.member)
 
     @ssu.command(name="on", description="Liga o SSU")

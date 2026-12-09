@@ -1,21 +1,23 @@
 # GBRP em Python
 
 O ponto de entrada é `main.py`, com Python 3.12 e discord.py. Os cogs
-ficam em `python_bot/cogs/`. Esta versão inclui os comandos de RG, `/atualizar rg`,
-`/ssu`, `/votacao`, `/painel whitelist`, `/historico`, `/funcional`
-e os subcomandos policiais de consulta, registro, edição, exclusão,
-publicação e procurados.
+ficam em `python_bot/cogs/`. A aplicação registra os 33 comandos e
+subcomandos slash da versão em uso, incluindo os painéis de administração,
+banco, documentos, disciplina e tickets. As opções são sincronizadas
+sem apagar grupos do Discord que tenham rotas externas desconhecidas.
 
-O log de inicialização mostra o carregamento de cada cog, erros com
-rastreamento e a lista final de cogs ativos. Como o bot não usa voz,
-um aviso sobre PyNaCl pode aparecer sem impedir a inicialização.
+Os cartões usam cabeçalho do GBRP, cor por área e campos de protocolo,
+situação, responsáveis e provas onde se aplicam. Funções avançadas da
+V46.1, como BVG e investimentos, operações empresariais e de facção,
+e alguns controles de tickets, ainda não têm paridade completa. Os
+registros históricos continuam no MySQL.
 
-A conversão ainda está incompleta. A inicialização sincroniza cada
-comando Python nos grupos totalmente implementados. Os comandos antigos
-e os grupos com subcomandos ainda pendentes ficam registrados como estão.
-Ao executar um comando ainda sem implementação, o Discord exibe uma
-mensagem privada explicando a indisponibilidade. A troca de produção
-depende da conversão dos demais módulos.
+O console da Discloud mostra o estado da conexão MySQL, horário de
+Brasília, nível, o carregamento dos cogs e o resumo da conexão ao Discord.
+Erros em interações, eventos e tarefas aparecem com o contexto da falha;
+as respostas de erro das interações incluem um protocolo. O cliente
+usa apenas as permissões de Gateway necessárias para comandos, mensagens,
+membros e reações.
 
 ## Migração
 

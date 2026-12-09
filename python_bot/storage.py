@@ -106,6 +106,12 @@ class MySQLStorage:
             decode_state(snapshot[0])
             await cursor.execute("INSERT INTO gbrp_estado (id, payload) VALUES (1, %s)", (snapshot[0],))
 
+    async def server_version(self) -> str:
+        async with self._mutex, await self._connection.cursor() as cursor:
+            await cursor.execute("SELECT VERSION()")
+            (version,) = await cursor.fetchone()
+            return str(version)
+
     async def read(self) -> State:
         async with self._mutex, await self._connection.cursor() as cursor:
             await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1")

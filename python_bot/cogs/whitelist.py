@@ -1,13 +1,13 @@
 import asyncio
 import io
 import time
-from contextlib import suppress
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, STAFF_ROLES
+from ..presentation import embed_card
+from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
 from .rg_photo import CampaignError, image_ext
 
@@ -43,13 +43,13 @@ def is_staff(interaction):
 
 def question(index):
     _, text, limit = QUESTIONS[index]
-    return discord.Embed(title=f"Pergunta {index + 1}/{len(QUESTIONS)}", description=text).set_footer(
+    return embed_card(section="Whitelist", title=f"Pergunta {index + 1}/{len(QUESTIONS)}", description=text).set_footer(
         text=f"Limite: {limit} caracteres • Digite cancelar para desistir"
     )
 
 
 def review_embed(user_id, answers, title="Novo pedido de whitelist"):
-    embed = discord.Embed(title=title)
+    embed = embed_card(section="Whitelist", title=title)
     embed.add_field(name="Discord", value=f"<@{user_id}>", inline=False)
     for index, (answer, (label, _, _)) in enumerate(zip(answers, QUESTIONS), start=1):
         embed.add_field(name=f"{index}. {label}", value=answer, inline=False)
@@ -71,7 +71,7 @@ async def respond(interaction, text):
         await interaction.response.send_message(text, ephemeral=True)
 
 
-class DenyReason(discord.ui.Modal, title="Motivo da negativa"):
+class DenyReason(LoggedModal, title="Motivo da negativa"):
     reason = discord.ui.TextInput(label="Motivo", style=discord.TextStyle.paragraph, max_length=500)
 
     def __init__(self, cog):
@@ -82,7 +82,7 @@ class DenyReason(discord.ui.Modal, title="Motivo da negativa"):
         await self.cog.decide(interaction, False, self.reason.value.strip())
 
 
-class WhitelistView(discord.ui.View):
+class WhitelistView(LoggedView):
     def __init__(self, cog, kind):
         super().__init__(timeout=None)
         options = {
@@ -114,11 +114,6 @@ class WhitelistView(discord.ui.View):
 
 
 class Whitelist(commands.Cog):
-    painel = app_commands.Group(
-        name="painel", description="Painéis do Gramado Brasil Roleplay", guild_ids=[GUILD_ID],
-        default_permissions=discord.Permissions.none(),
-    )
-
     def __init__(self, bot: commands.Bot, store: MySQLStorage):
         self.bot = bot
         self.store = store
@@ -144,13 +139,11 @@ class Whitelist(commands.Cog):
             raise WhitelistError("O canal de análise da whitelist precisa ser privado.")
         return channel
 
-    @painel.command(name="whitelist", description="Envia painel de whitelist (staff)")
-    @app_commands.describe(banner="Imagem opcional")
     async def panel(self, interaction: discord.Interaction, banner: discord.Attachment | None = None):
         if not is_staff(interaction):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         await interaction.response.defer(ephemeral=True)
-        embed = discord.Embed(title="🌲Whitelist Gramado Brasil Roleplay", description=(
+        embed = embed_card(section="Whitelist", title="🌲Whitelist Gramado Brasil Roleplay", description=(
             "Antes de começar sua jornada, responda às perguntas sobre sua experiência com roleplay.\n\n"
             "**⚠️ Informações importantes**\n"
             "・Responda todas as perguntas com atenção.\n・Aguarde a análise da equipe.\n・Prazo de até 48 horas."
@@ -264,11 +257,11 @@ class Whitelist(commands.Cog):
                 try:
                     await self.store.update(submitted)
                 except Exception:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                         await request.delete()
                     raise
                 text = "✅ Pedido enviado! Aguarde a análise da staff."
-        with suppress(discord.HTTPException):
+        with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
             await interaction.message.edit(view=None)
         await respond(interaction, text)
 
@@ -308,7 +301,7 @@ class Whitelist(commands.Cog):
                     if not member.get_role(VERIFIED):
                         raise WhitelistError("Cargo não foi atribuído. Pedido mantido.")
                     if unverified := member.get_role(UNVERIFIED):
-                        with suppress(discord.HTTPException):
+                        with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                             await member.remove_roles(unverified, reason="Whitelist aprovada")
                 elif member and member.get_role(VERIFIED):
                     raise WhitelistError("O jogador já tem whitelist.")
@@ -328,9 +321,9 @@ class Whitelist(commands.Cog):
             embed.add_field(name="Resultado", value=f"{result.capitalize()} por {interaction.user.mention}")
             if reason:
                 embed.add_field(name="Motivo da negativa", value=reason)
-            with suppress(discord.HTTPException):
+            with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                 await message.edit(embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
-            with suppress(discord.HTTPException):
+            with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                 user = member or await self.bot.fetch_user(int(user_id))
                 text = f"Seu pedido de whitelist foi **{result}**."
                 if reason:
@@ -354,7 +347,7 @@ class Whitelist(commands.Cog):
 
             await self.store.update(clear)
         for uid in old:
-            with suppress(discord.HTTPException):
+            with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                 user = await self.bot.fetch_user(int(uid))
                 await user.send("⏰ Sua whitelist expirou. Para recomeçar, utilize o painel.")
 
