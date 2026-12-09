@@ -4,10 +4,11 @@ O ponto de entrada é `main.py`, com Python 3.12 e discord.py. Os cogs
 ficam em `python_bot/cogs/`. Esta versão inclui `/atualizar rg`,
 `/ssu`, `/votacao` e `/painel whitelist`.
 
-A conversão ainda está incompleta. A inicialização verifica os comandos
-já registrados na guilda e interrompe a sincronização se houver
-comandos antigos sem implementação em Python. Para testes no Discord,
-use uma aplicação separada e um banco de teste. A troca de produção
+A conversão ainda está incompleta. A inicialização sincroniza cada
+comando Python nos grupos totalmente implementados. Os comandos antigos
+e os grupos com subcomandos ainda pendentes ficam registrados como estão.
+Ao executar um comando ainda sem implementação, o Discord exibe uma
+mensagem privada explicando a indisponibilidade. A troca de produção
 depende da conversão dos demais módulos.
 
 ## Migração
