@@ -85,37 +85,50 @@ def change_session(state, action, poll=None):
         prepare_notice(current, "votacao", action, notify=False)
 
 
-def notice_card(current, destination):
+def vote_count_label(count):
+    return f"{count} voto" if count == 1 else f"{count} votos"
+
+
+def poll_card(poll, *, opened, timestamp, logo=None):
+    counts = [0, 0, 0]
+    for index in poll["votos"].values():
+        counts[index] += 1
+    total = sum(counts)
+    status = "🟢 **Votação aberta**" if opened else "🔒 **Votação encerrada**"
+    description = f"{status} · Horário de Brasília\n**Clima previsto** · {poll['clima']}\n"
+    description += f"\n📊 **{vote_count_label(total)} no total**"
+    if opened:
+        description += "\n-# Use os botões para votar. Você pode trocar de horário enquanto a votação estiver aberta."
+    card = discord.Embed(
+        title="🗳️ Escolha o horário da próxima sessão" if opened else "🏁 Resultado da votação de sessão",
+        description=description, colour=0x7966F2 if opened else ACCENTS["warning"], timestamp=timestamp,
+    ).set_footer(text=FOOTER)
+    if logo:
+        card.set_thumbnail(url=logo)
+    for hour, emoji, count in zip(poll["horarios"], BALLOT_EMOJIS, counts):
+        share = count / total if total else 0
+        filled = round(share * 10)
+        progress = "▰" * filled + "▱" * (10 - filled)
+        card.add_field(name=f"{emoji}  {hour}", value=f"`{progress}`  **{share:.0%}** · {vote_count_label(count)}",
+                       inline=False)
+    if not opened:
+        winners = [hour for hour, count in zip(poll["horarios"], counts) if count == max(counts)]
+        if not total:
+            result = "Nenhum voto registrado."
+        elif len(winners) == 1:
+            result = f"🏆 **{winners[0]}** foi o horário mais votado."
+        else:
+            result = "⚖️ Empate entre **" + "** e **".join(winners) + "**. A equipe vai decidir o horário."
+        card.add_field(name="Apuração", value=result, inline=False)
+    return card
+
+
+def notice_card(current, destination, *, logo=None):
     notice = current["avisos"][destination]
     kind = notice["tipo"]
     timestamp = datetime.fromtimestamp(notice["versao"] / 1000, timezone.utc)
     if kind in {"votacao", "resultado"}:
-        poll = current["votacao"]
-        opened = kind == "votacao"
-        card = embed_card(
-            section=SECTION, timestamp=timestamp, colour=0x8D7CF6 if opened else ACCENTS["warning"],
-            title="🗳️ Votação de horário" if opened else "📊 Resultado da votação",
-            description=("Horários de Brasília. Escolha a opção que funciona para você. "
-                         "Você pode mudar seu voto até a equipe encerrar a votação."
-                         if opened else "A votação foi encerrada pela equipe. Horários de Brasília."),
-        )
-        count = [0, 0, 0]
-        for index in poll["votos"].values():
-            count[index] += 1
-        for index, (emoji, hour) in enumerate(zip(BALLOT_EMOJIS, poll["horarios"])):
-            card.add_field(name=f"{emoji} Horário {index + 1}",
-                           value=f"**{hour}**" + ("" if opened else f"\n{count[index]} voto(s)"))
-        card.add_field(name="🌡️ Temperatura prevista", value=poll["clima"], inline=False)
-        if not opened:
-            winners = [hour for hour, votes in zip(poll["horarios"], count) if votes == max(count)]
-            if not any(count):
-                result = "Nenhum voto registrado."
-            elif len(winners) == 1:
-                result = f"🏆 **{winners[0]}** foi o horário mais votado."
-            else:
-                result = "⚖️ Empate entre **" + "** e **".join(winners) + "**. A equipe vai decidir o horário."
-            card.add_field(name="Apuração", value=result, inline=False)
-        return card
+        return poll_card(current["votacao"], opened=kind == "votacao", timestamp=timestamp, logo=logo)
     if kind == "online":
         card = embed_card(
             section=SECTION, title="🟢 Sessão iniciada", timestamp=timestamp, colour=ACCENTS["success"],
@@ -135,11 +148,12 @@ def notice_card(current, destination):
 
 
 class SessionBallot(LoggedView):
-    def __init__(self, cog):
+    def __init__(self, cog, hours=None):
         super().__init__(timeout=None)
         self.cog = cog
         for index, emoji in enumerate(BALLOT_EMOJIS):
-            button = discord.ui.Button(label=f"Horário {index + 1}", emoji=emoji, style=discord.ButtonStyle.primary,
+            label = hours[index] if hours else f"Horário {index + 1}"
+            button = discord.ui.Button(label=label, emoji=emoji, style=discord.ButtonStyle.primary,
                                        custom_id=f"gbrp:sessao-teste:voto:{index}")
 
             async def select(interaction, option=index):
@@ -269,7 +283,10 @@ class Session(commands.Cog):
                     or posted.get("id") != str(interaction.message.id)):
                 raise CharacterError("Esta votação foi encerrada ou substituída.")
             poll = current["votacao"]
-            poll["votos"][str(interaction.user.id)] = option
+            voter = str(interaction.user.id)
+            if poll["votos"].get(voter) != option:
+                poll["votos"][voter] = option
+                poll["versaoVotos"] = poll.get("versaoVotos", 0) + 1
             return poll["horarios"][option]
 
         try:
@@ -277,7 +294,15 @@ class Session(commands.Cog):
         except CharacterError as error:
             await interaction.edit_original_response(content=str(error))
         else:
-            await interaction.edit_original_response(content=f"✅ Seu voto em **{hour}** foi registrado.")
+            try:
+                await interaction.edit_original_response(content=f"✅ Seu voto em **{hour}** foi registrado.")
+            finally:
+                # Announcements and edits share the lock so an old tally cannot overwrite a newer one.
+                async with self.lock:
+                    try:
+                        await self.sync()
+                    except Exception:
+                        LOG.exception("[SESSÃO] Voto salvo. A atualização da contagem será retomada.")
 
     async def sync(self):
         current = session(await self.store.read())
@@ -285,7 +310,9 @@ class Session(commands.Cog):
         for destination, channel_id in CHANNELS.items():
             previous = current["publicados"].get(destination, {})
             pending = notice_pending(current, destination)
-            if not pending and not current["remocoes"].get(destination):
+            is_ballot = current["avisos"].get(destination, {}).get("tipo") == "votacao"
+            refresh = is_ballot and previous.get("versaoVotos") != current["votacao"].get("versaoVotos", 0)
+            if not pending and not refresh and not current["remocoes"].get(destination):
                 continue
             try:
                 channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
@@ -293,6 +320,8 @@ class Session(commands.Cog):
                     raise CharacterError(f"Canal de sessão inválido ({channel_id}).")
                 if pending:
                     await self.publish(channel, current, destination, previous)
+                elif refresh:
+                    await self.refresh_ballot(channel, current, destination, previous)
                 for old in current["remocoes"].get(destination, ()):
                     with suppress(discord.NotFound):
                         await channel.get_partial_message(int(old)).delete()
@@ -302,16 +331,31 @@ class Session(commands.Cog):
                 LOG.exception("[SESSÃO] Falha ao atualizar canal %s. Haverá nova tentativa.", channel_id)
         return complete
 
+    async def refresh_ballot(self, channel, current, destination, posted):
+        poll = current["votacao"]
+        logo = getattr(channel.guild, "icon", None)
+        message = channel.get_partial_message(int(posted["id"]))
+        await message.edit(
+            embed=notice_card(current, destination, logo=logo.url if logo else None),
+            view=SessionBallot(self, poll["horarios"]), allowed_mentions=NO_MENTIONS,
+        )
+        await self.store.update(lambda state: session(state)["publicados"][destination].update(
+            versaoVotos=poll.get("versaoVotos", 0),
+        ))
+
     async def publish(self, channel, current, destination, previous):
         desired = current["avisos"][destination]
-        card = notice_card(current, destination)
+        logo = getattr(channel.guild, "icon", None)
+        card = notice_card(current, destination, logo=logo.url if logo else None)
         notified = desired["mencionar_dev"]
-        view = self.ballot if desired["tipo"] == "votacao" else None
+        poll = current["votacao"] if desired["tipo"] == "votacao" else None
+        view = SessionBallot(self, poll["horarios"]) if poll is not None else None
+        receipt = {"versao": desired["versao"]}
         after = card.timestamp - timedelta(seconds=5)
         # Adopt an announcement the bot sent before a lost response or a restart.
         async for message in channel.history(limit=50, after=after):
             if message.author.id == self.bot.user.id and any(
-                item.footer.text == FOOTER and item.title == card.title and item.timestamp == card.timestamp
+                item.footer.text == FOOTER and item.timestamp == card.timestamp
                 for item in message.embeds
             ):
                 break
@@ -321,11 +365,13 @@ class Session(commands.Cog):
                 allowed_mentions=DEV_ONLY if notified else NO_MENTIONS,
                 nonce=f"st:{destination}:{desired['versao']}",
             )
+            if poll is not None:
+                receipt["versaoVotos"] = poll.get("versaoVotos", 0)
         message_id = str(message.id)
 
         def remember(state):
             saved = session(state)
-            saved["publicados"][destination] = {"versao": desired["versao"], "id": message_id}
+            saved["publicados"][destination] = {**receipt, "id": message_id}
             if previous.get("id") and previous["id"] != message_id:
                 saved["remocoes"].setdefault(destination, []).append(previous["id"])
 
