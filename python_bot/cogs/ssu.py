@@ -12,7 +12,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
-from ..presentation import embed_card
+from ..presentation import ACCENTS, embed_card, recolour_card
 from ..runtime_logging import LOG, log_discord_failure
 from ..storage import MySQLStorage
 
@@ -279,7 +279,8 @@ class SSU(commands.Cog):
         result.set_footer(text=f"Votação ID: {vote['mensagem_id']}")
         if message.embeds:
             with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
-                await message.edit(embed=message.embeds[0].copy().set_footer(text="Votação encerrada"))
+                ended = recolour_card(message.embeds[0], section="Servidor e votação", colour=ACCENTS["neutral"])
+                await message.edit(embed=ended.set_footer(text="Votação encerrada"))
         posted = await channel.send(embed=result, allowed_mentions=discord.AllowedMentions.none())
         await self.store.update(lambda state: state["votacao"]["atual"].update(resultado_id=str(posted.id)))
 

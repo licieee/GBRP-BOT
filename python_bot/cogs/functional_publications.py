@@ -8,7 +8,7 @@ import discord
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID
-from ..presentation import embed_card
+from ..presentation import ACCENTS, embed_card
 from .documents import NAMES, document_status, format_date
 from .rg_photo import owner_and_slot
 
@@ -53,7 +53,10 @@ def footer_marker(document_id):
 
 def publication_card(document_id, data, label, title=None):
     situation = data.get("situacao")
-    color = {"ativo": 0x25A87A, "suspenso": 0xE3A535, "revogado": 0xD95261}.get(situation, 0x788493)
+    color = {
+        "ativo": ACCENTS["success"], "suspenso": ACCENTS["warning"],
+        "revogado": ACCENTS["danger"], "vencido": ACCENTS["danger"],
+    }.get(situation, ACCENTS["neutral"])
     uid = str(data.get("uid") or "")
     owner, slot = owner_and_slot(uid) if uid.isdecimal() else (None, None)
     card = embed_card(
@@ -62,9 +65,10 @@ def publication_card(document_id, data, label, title=None):
                     + (f"\nTitular: <@{owner}> • Personagem {slot}" if owner else ""),
     )
     for name, value in (
-        ("🏛️ Instituição", data.get("instituicao")), ("🛡️ Cargo", data.get("cargo")),
         ("📌 Situação", f"**{NAMES.get(situation, 'Indisponível').upper()}**"),
-        ("🪪 Matrícula", data.get("matricula") or document_id), ("RG", data.get("rg")),
+        ("🪪 Matrícula", f"`{data.get('matricula') or document_id}`"),
+        ("RG", f"`{data.get('rg') or '—'}`"),
+        ("🏛️ Instituição", data.get("instituicao")), ("🛡️ Cargo", data.get("cargo")),
         ("📅 Emissão", format_date(data.get("em"))),
         ("⌛ Validade", format_date(data["validade"]) if data.get("validade") else "Vínculo institucional"),
     ):

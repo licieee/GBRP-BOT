@@ -9,7 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID
-from ..presentation import embed_card
+from ..presentation import ACCENTS, embed_card
 from ..runtime_logging import LoggedView
 from ..storage import MySQLStorage
 from .rg import GUILD, SLOTS
@@ -150,8 +150,8 @@ def format_date(value):
 
 def functional_cards(owner, profiles, documents, personagem=None, thumbnail=None):
     status_style = {
-        "ativo": ("🟢 ATIVA", 0x25A87A), "suspenso": ("🟡 SUSPENSA", 0xE3A535),
-        "revogado": ("🔴 REVOGADA", 0xD95261), "vencido": ("🔴 VENCIDA", 0xD95261),
+        "ativo": ("🟢 ATIVA", ACCENTS["success"]), "suspenso": ("🟡 SUSPENSA", ACCENTS["warning"]),
+        "revogado": ("🔴 REVOGADA", ACCENTS["danger"]), "vencido": ("🔴 VENCIDA", ACCENTS["danger"]),
     }
     cards = []
     for key, rg in profiles.items():
@@ -173,7 +173,7 @@ def functional_cards(owner, profiles, documents, personagem=None, thumbnail=None
                 description=identity + "\n\nNenhuma identidade funcional emitida para este personagem.",
             ))
         for item in selected.values():
-            status, colour = status_style.get(document_status(item), ("⚪ INDISPONÍVEL", 0x788493))
+            status, colour = status_style.get(document_status(item), ("⚪ INDISPONÍVEL", ACCENTS["neutral"]))
             card = embed_card(
                 section="Registro institucional", title="🪪 " + str(item.get("instituicao") or "Identidade funcional")[:240],
                 description=identity, protocol=item.get("matricula") or item["id"], colour=colour, thumbnail=thumbnail,

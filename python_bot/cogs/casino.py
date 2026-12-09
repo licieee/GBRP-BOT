@@ -216,7 +216,7 @@ class Casino(commands.Cog):
     async def result(self, interaction, uid, outcome):
         view = None
         if hand := outcome.get("hand"):
-            card = embed_card(section="Banrisul RP", title="🃏 Blackjack", protocol=hand["id"], description=(
+            card = embed_card(section="Cassino RP", title="🃏 Blackjack", protocol=hand["id"], description=(
                 f"**Sua mão:** {cards_text(hand['player'])} ({blackjack_value(hand['player'])})\n"
                 f"**Casa:** {cards_text(hand['dealer'][:1])} 🂠"
             ))
@@ -233,9 +233,9 @@ class Casino(commands.Cog):
                 button.callback = move
                 view.add_item(button)
         elif outcome.get("cancelled"):
-            card = embed_card(section="Banrisul RP", title="Partida encerrada", description="A conta original foi removida.")
+            card = embed_card(section="Cassino RP", title="Partida encerrada", description="A conta original foi removida.")
         else:
-            card = embed_card(section="Banrisul RP", title=outcome["jogo"], description=outcome["resultado"], protocol=outcome["id"])
+            card = embed_card(section="Cassino RP", title=outcome["jogo"], description=outcome["resultado"], protocol=outcome["id"])
             for label, amount in (("Entrada", outcome["entrada"]), ("Retorno", outcome["premio"]), ("Saldo", outcome["saldo"])):
                 card.add_field(name=label, value=funds(amount))
         await interaction.edit_original_response(embed=card, view=view)
@@ -248,10 +248,10 @@ class Casino(commands.Cog):
         account = economy(state)["contas"].get(uid)
         casino = casino_state(state)
         player = casino["jogadores"].get(uid, {})
-        card = embed_card(section="Banrisul RP", title="🎰 Royal Casino Gramado", description=(
+        card = embed_card(section="Cassino RP", title="🎰 Royal Casino Gramado", description=(
             "Entretenimento com créditos internos do RP. Entrada de R$ 10 a R$ 500 por rodada. "
             "Limite diário de 20 partidas e R$ 2.000 em entradas."
-        ), colour=0xE7AA42)
+        ))
         card.add_field(name="Situação", value="Aberto" if casino["aberto"] else "Fechado")
         card.add_field(name="Saldo", value=funds(available(account)) if account else "Sem conta")
         card.add_field(name="Partidas", value=str(player.get("partidas", 0)))
@@ -292,7 +292,7 @@ class Casino(commands.Cog):
                 for row in reversed(latest.get("historico", [])[-8:])
             ]
             await i.response.send_message(embed=embed_card(
-                section="Banrisul RP", title="Histórico do cassino", description="\n\n".join(lines) or "Nenhuma partida.",
+                section="Cassino RP", title="Histórico do cassino", description="\n\n".join(lines) or "Nenhuma partida.",
             ), ephemeral=True)
         history.callback = show_history
         view.add_item(history)

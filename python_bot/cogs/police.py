@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID
-from ..presentation import embed_card
+from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LoggedModal, LoggedView
 from ..storage import MySQLStorage
 from .rg import CharacterError, SLOTS, choose_slot, mention_character
@@ -71,17 +71,31 @@ def fine_cents(value):
 
 
 def public_embed(record, rg):
-    card = embed_card(section="Registro policial", title=f"📑 {TYPES[record['tipo']]} • RP", colour=0x008080)
-    for name, text in (
-        ("Cidadão", rg.get("nome")), ("Nº do RG", record["rg_numero"]), ("Código", record["id"]),
-        ("Situação", str(record["situacao"]).upper()), ("Descrição", record.get("descricao")),
-        ("Local", record.get("local")), ("Informação adicional", record.get("extra")),
-        ("Registrado por", mention_character(str(record["autor_id"]))),
+    situation = str(record["situacao"]).lower()
+    status_label, colour = {
+        "ativo": ("🔵 ATIVO", None), "encerrado": ("🟢 ENCERRADO", ACCENTS["success"]),
+        "cancelado": ("⚪ CANCELADO", ACCENTS["neutral"]),
+    }.get(situation, (situation.upper(), None))
+    card = embed_card(
+        section="Registro policial", title=f"🚓 {TYPES[record['tipo']]} • RP", protocol=record["id"],
+        description=f"**Cidadão:** {discord.utils.escape_markdown(str(rg.get('nome') or '—')[:120])}",
+        colour=colour,
+    )
+    for name, value in (
+        ("📌 Situação", f"**{status_label}**"), ("🪪 Nº do RG", f"`{record['rg_numero']}`"),
+        ("📅 Registro", display_time(record.get("criado_em"), milliseconds=False)),
     ):
-        card.add_field(name=name, value=str(text or "—")[:1024], inline=False)
+        card.add_field(name=name, value=value)
+    card.add_field(name="📋 Descrição", value=str(record.get("descricao") or "—")[:1024], inline=False)
+    for name, value in (
+        ("📍 Local", record.get("local")), ("🛡️ Registrado por", mention_character(str(record["autor_id"]))),
+    ):
+        card.add_field(name=name, value=str(value or "—")[:1024])
     if record.get("valor_centavos"):
         whole, fraction = divmod(record["valor_centavos"], 100)
-        card.add_field(name="Valor da multa", value=f"R$ {whole},{fraction:02}")
+        card.add_field(name="💰 Multa", value=f"**R$ {whole},{fraction:02}**")
+    if record.get("extra"):
+        card.add_field(name="Informação adicional", value=str(record["extra"])[:1024], inline=False)
     return card.set_footer(text=f"Gramado RP • {record['id']} • registro de personagem")
 
 
