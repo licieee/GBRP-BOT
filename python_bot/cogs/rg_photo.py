@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import time
+from dataclasses import dataclass
 from uuid import uuid4
 
 import discord
@@ -18,7 +19,19 @@ from .rg_views import (
 log = logging.getLogger(__name__)
 DEADLINE_MS = int(RG_DEADLINE.timestamp() * 1000)
 DEADLINE_TEXT = "20/12/2026 às 17h (horário de Brasília)"
+SENT_TEXT = f"Foto enviada. A aprovação precisa ocorrer até {DEADLINE_TEXT}."
 MAX_BYTES = 8 * 1024 * 1024
+UPLOAD_TTL_MS = 10 * 60 * 1000
+
+
+@dataclass
+class PhotoUpload:
+    key: str
+    number: str
+    channel_id: int
+    prompt_id: int
+    expires: int
+    busy: bool = False
 
 
 class CampaignError(Exception):
@@ -133,6 +146,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
         self.store = store
         self._lock = asyncio.Lock()
         self._attempts = {}
+        self._uploads: dict[int, PhotoUpload] = {}
 
     async def cog_load(self):
         state = await self.store.read()
@@ -184,21 +198,19 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
         return entry
 
     @app_commands.command(name="rg", description="Envia nova foto para um RG já existente")
-    @app_commands.describe(foto="Nova foto PNG, JPG, GIF ou WEBP (até 8 MB)", personagem="Qual RG do jogador?")
+    @app_commands.describe(foto="Opcional. Deixe em branco para enviar a foto pela DM", personagem="Qual RG do jogador?")
     @app_commands.choices(personagem=[
         app_commands.Choice(name="Personagem 1", value=1),
         app_commands.Choice(name="Personagem 2", value=2),
     ])
     async def atualizar_rg(
-        self, interaction: discord.Interaction, foto: discord.Attachment,
+        self, interaction: discord.Interaction, foto: discord.Attachment | None = None,
         personagem: app_commands.Choice[int] | None = None,
     ):
         try:
             self.require_open()
             if interaction.guild_id != GUILD_ID:
                 raise CampaignError("Comando exclusivo do Gramado Brasil Roleplay.")
-            if not 0 < foto.size <= MAX_BYTES:
-                raise CampaignError("A foto deve ter até 8 MB.")
             await interaction.response.defer(ephemeral=True)
             initial = await self.store.read()
             keys = [slot_key(interaction.user.id, slot) for slot in (1, 2)]
@@ -206,25 +218,106 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             if personagem is None and len(existing) > 1:
                 raise CampaignError("Selecione o personagem que deseja atualizar.")
             key = keys[personagem.value - 1] if personagem else (existing or keys)[0]
-            content = await foto.read()
-            if not 0 < len(content) <= MAX_BYTES or len(content) != foto.size:
-                raise CampaignError("Anexo incompleto ou maior que 8 MB.")
-            await self.submit(interaction, key, content)
+            entry = campaign_entry(initial, key)
+            if not entry or entry["status"] not in {"aguardando", "negado"}:
+                raise CampaignError("O RG está fora da campanha ou já tem pedido enviado.")
+            number = str(entry["numero"])
+            if foto is None:
+                await self.open_upload(interaction, key, number)
+            else:
+                content = await self.read_photo(foto)
+                await self.submit(interaction.guild, key, content, number)
+                self._uploads.pop(interaction.user.id, None)
+                await self.respond(interaction, SENT_TEXT)
         except CampaignError as error:
             await self.respond(interaction, str(error))
 
-    async def submit(self, interaction, key, content):
+    @staticmethod
+    async def read_photo(item):
+        if not 0 < item.size <= MAX_BYTES:
+            raise CampaignError("A foto deve ter até 8 MB.")
+        try:
+            content = await item.read()
+        except discord.HTTPException as error:
+            raise CampaignError("Não foi possível baixar a foto. Envie o arquivo novamente.") from error
+        if len(content) != item.size:
+            raise CampaignError("O anexo chegou incompleto. Envie o arquivo novamente.")
+        return content
+
+    async def open_upload(self, interaction, key, number):
+        _, slot = owner_and_slot(key)
+        user = interaction.user
+        try:
+            prompt = await user.send(
+                f"📷 **Atualização de foto do RG • Personagem {slot}**\n"
+                "Use **Responder** nesta mensagem e anexe uma foto PNG, JPG, GIF ou WEBP de até 8 MB. "
+                "Você tem 10 minutos para enviar.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as error:
+            raise CampaignError("Não consegui abrir sua DM. Habilite mensagens diretas do servidor e tente novamente.") from error
+        self._uploads[user.id] = PhotoUpload(key, number, prompt.channel.id, prompt.id, timestamp() + UPLOAD_TTL_MS)
+        await self.respond(interaction, "Abra a DM do bot e responda à mensagem que enviei com a foto anexada.")
+
+    def captures_upload(self, message):
+        upload = self._uploads.get(message.author.id)
+        reference = getattr(message, "reference", None)
+        return bool(
+            message.guild is None and not message.author.bot and upload and message.channel.id == upload.channel_id
+            and reference and reference.message_id == upload.prompt_id
+        )
+
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        if not self.captures_upload(message):
+            return
+        owner = message.author.id
+        upload = self._uploads[owner]
+        if upload.busy:
+            return
+        if upload.expires <= timestamp():
+            self._uploads.pop(owner, None)
+            return await message.channel.send("O envio expirou. Abra /atualizar rg novamente no servidor.")
+        upload.busy = True
+        try:
+            self.require_open()
+            if len(message.attachments) != 1:
+                raise CampaignError("Responda à mensagem de atualização com exatamente uma foto anexada.")
+            guild = self.bot.get_guild(GUILD_ID)
+            if guild is None:
+                raise CampaignError("O servidor está indisponível. Tente novamente em instantes.")
+            try:
+                await guild.fetch_member(owner)
+            except discord.NotFound:
+                raise CampaignError("A atualização de RG está disponível para membros do servidor GBRP.") from None
+            content = await self.read_photo(message.attachments[0])
+            if self._uploads.get(owner) is not upload or upload.expires <= timestamp():
+                raise CampaignError("Este envio expirou ou foi substituído. Use a mensagem mais recente do bot.")
+            await self.submit(guild, upload.key, content, upload.number)
+        except CampaignError as error:
+            await message.channel.send(str(error))
+        except Exception:
+            log.exception("Falha no envio de foto de RG pela DM.")
+            await message.channel.send("Não foi possível concluir o envio. Confira o pedido ou tente novamente.")
+        else:
+            if self._uploads.get(owner) is upload:
+                self._uploads.pop(owner)
+            await message.channel.send(SENT_TEXT)
+        finally:
+            upload.busy = False
+
+    async def submit(self, guild, key, content, expected_number):
         async with self._lock:
             self.require_open()
             state = await self.store.read()
             entry = campaign_entry(state, key)
-            if not entry or entry["status"] not in {"aguardando", "negado"}:
-                raise CampaignError("O RG está fora da campanha ou já tem pedido enviado.")
+            if not entry or str(entry["numero"]) != expected_number or entry["status"] not in {"aguardando", "negado"}:
+                raise CampaignError("O RG mudou, está fora da campanha ou já tem pedido enviado.")
             filename = "foto" + image_ext(content)
             request_id = str(uuid4())
             photo_id = "rg:" + request_id
-            channel = interaction.guild.get_channel(RG_REVIEW_CHANNEL)
-            if not channel or channel.permissions_for(interaction.guild.default_role).view_channel:
+            channel = guild.get_channel(RG_REVIEW_CHANNEL)
+            if not channel or channel.permissions_for(guild.default_role).view_channel:
                 raise CampaignError("O canal de revisão de RG precisa estar disponível e ser privado.")
             card = rg_card(state["rgs"][key], key, "Atualização de foto do RG", image=f"attachment://{filename}")
             view = LoggedView(timeout=None)
@@ -241,7 +334,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                 def enqueue(data):
                     self.require_open()
                     current = campaign_entry(data, key)
-                    if not current or current["status"] not in {"aguardando", "negado"}:
+                    if not current or str(current["numero"]) != expected_number or current["status"] not in {"aguardando", "negado"}:
                         raise CampaignError("O RG mudou durante o envio.")
                     current.update(
                         status="pendente", requestId=request_id, photoId=photo_id,
@@ -255,7 +348,6 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                     with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await message.delete()
                 raise
-            await self.respond(interaction, f"Foto enviada. A aprovação precisa ocorrer até {DEADLINE_TEXT}.")
 
     async def remove_attachment(self, key):
         if key:
@@ -374,6 +466,10 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
     @tasks.loop(seconds=15)
     async def campaign_clock(self):
         try:
+            now = timestamp()
+            for owner, upload in list(self._uploads.items()):
+                if not upload.busy and upload.expires + UPLOAD_TTL_MS <= now:
+                    self._uploads.pop(owner, None)
             await self.expire()
             state = await self.store.read()
             entries = state.get("campanhaFotoRG", {}).get("entries", {})

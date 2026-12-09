@@ -175,7 +175,9 @@ class Discipline(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message):
-        await self.evidence.receive(message)
+        rg_photo = self.bot.get_cog("RGPhoto")
+        if not rg_photo or not rg_photo.captures_upload(message):
+            await self.evidence.receive(message)
 
     async def confirm_penalty(self, owner, expected, evidence_files, evidence_links):
         guild = self.bot.get_guild(GUILD_ID)

@@ -129,7 +129,7 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.inbox.captures(self.message("https://example.com", guild=GUILD_ID)))
         self.assertFalse(self.inbox.captures(self.message("https://example.com", author=SimpleNamespace(id=999))))
         store = SimpleNamespace(read=AsyncMock())
-        whitelist = Whitelist(SimpleNamespace(get_cog=lambda _: self.cog), store)
+        whitelist = Whitelist(SimpleNamespace(get_cog=lambda name: self.cog if name == "Discipline" else None), store)
         await whitelist.on_message(self.message("https://example.com"))
         store.read.assert_not_awaited()
         with self.assertRaisesRegex(DisciplineError, "em andamento"):
