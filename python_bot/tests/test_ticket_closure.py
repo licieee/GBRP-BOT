@@ -1,7 +1,9 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import discord
 
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.tickets import (
@@ -103,6 +105,23 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
         schedule_closure(self.state, "42", STAFF, "Motivo", 100)
         with self.assertRaisesRegex(CharacterError, "agendado"):
             await self.cog.check_close(ctx(DEVELOPER_ID), "42", from_panel=True)
+
+    async def test_restart_completes_closure_when_channel_is_already_gone(self):
+        schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        self.cog.channel.side_effect = discord.NotFound(
+            Mock(status=404), {"code": 10003, "message": "Unknown Channel"},
+        )
+        row = scheduled_closures(self.state)[0]
+        with patch("python_bot.cogs.tickets.CHANNEL_CHECK_DELAYS", (0, 0, 0)):
+            await self.cog.finalize_closure(row)
+        self.assertEqual(self.cog.channel.await_count, 3)
+        saved = self.state["ticketsV42"]["items"]["42"]
+        self.assertEqual(saved["state"], "closed")
+        self.assertEqual(saved["closeReason"], "Encerrado")
+        self.assertTrue(saved["closeChannelMissing"])
+        self.assertFalse(saved["archived"])
+        self.assertFalse(scheduled_closures(self.state))
+        self.cog.transcript.assert_not_awaited()
 
     async def test_dashboard_paginates_all_open_tickets(self):
         rows = [dict(id=str(i), owner=str(OWNER), cat="outros") for i in range(1, 53)]

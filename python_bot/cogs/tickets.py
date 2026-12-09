@@ -11,7 +11,7 @@ from discord.ext import commands
 
 from ..config import DEVELOPER_ID, GUILD_ID
 from ..presentation import ACCENTS, display_time, embed_card
-from ..runtime_logging import LOG, LoggedView, log_discord_failure
+from ..runtime_logging import LOG, LoggedView
 from .discipline import DISCIPLINE_ROLES
 from .economy import Form, in_roles
 from .rg import CharacterError
@@ -25,6 +25,8 @@ TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
 CLOSE_DELAY_MS = 5_000
 CLOSE_RETRY_MS = 30_000
 CLOSE_JOB_BATCH = 10
+CHANNEL_CHECK_DELAYS = (0, 0.5, 1)
+ACTIVE_TICKET_STATES = {"creating", "open", "closing"}
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
 CATEGORY_CHANNELS = {
     "denuncia": 1580243524643721437,
@@ -94,17 +96,26 @@ def channel_name(kind, user_name, fallback):
     return f"{prefix}-{slug[:100 - len(prefix) - 1].rstrip('-')}"
 
 
-def reserve_ticket(state, owner, kind, reason):
-    data = tickets(state)
-    existing = next((row for row in data["items"].values() if str(row.get("owner")) == owner
-                     and row.get("cat") == kind and row.get("state") != "failed"), None)
+def active_tickets(state, owner, kind):
+    return [
+        row for row in tickets(state)["items"].values()
+        if str(row.get("owner")) == owner and row.get("cat") == kind and row.get("state") in ACTIVE_TICKET_STATES
+    ]
+
+
+def require_no_active_ticket(state, owner, kind):
+    existing = next(iter(active_tickets(state, owner, kind)), None)
     if existing:
         reference = protocol(existing)
-        location = f" (<#{existing['channel']}>)" if existing.get("channel") and existing["state"] == "open" else ""
-        raise CharacterError(
-            f"Você já abriu um ticket nessa categoria: `{reference}`{location}. "
-            "Se precisar retomar o assunto, peça à staff para reabrir o atendimento."
-        )
+        if existing["state"] == "closing":
+            raise CharacterError(f"O ticket `{reference}` está sendo encerrado. Aguarde para abrir outro.")
+        location = f" (<#{existing['channel']}>)" if existing.get("channel") else ""
+        raise CharacterError(f"Você já tem um ticket aberto nessa categoria: `{reference}`{location}.")
+
+
+def reserve_ticket(state, owner, kind, reason):
+    require_no_active_ticket(state, owner, kind)
+    data = tickets(state)
     counter = max(int(data.get("next", 0)), max((int(key) for key in data["items"] if key.isdigit()), default=0)) + 1
     data["next"] = counter
     row = dict(id=str(counter), owner=owner, state="creating", cat=kind, created=timestamp(),
@@ -232,6 +243,57 @@ class Tickets(commands.Cog):
             raise CharacterError("Use os controles com a staff, no canal do atendimento correspondente.")
         return row
 
+    async def verify_ticket_channel(self, row, guild=None):
+        """Confirm a missing channel across several checks against the Discord API."""
+        last_error = None
+        topic = f"{protocol(row)} • {CATEGORIES[row['cat']]}" if not row.get("channel") else None
+        for delay in CHANNEL_CHECK_DELAYS:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if topic is None:
+                    return await self.channel(row["channel"])
+                if guild is None:
+                    guild = self.bot.get_guild(GUILD_ID)
+                    if guild is None:
+                        raise CharacterError("Servidor de atendimento indisponível.")
+                channel = next((item for item in await guild.fetch_channels()
+                                if isinstance(item, discord.TextChannel) and item.topic == topic), None)
+                if channel is not None:
+                    return channel
+            except discord.NotFound:
+                if topic is not None:
+                    raise
+            except discord.HTTPException as error:
+                last_error = error
+        if last_error is not None:
+            raise last_error
+        return None
+
+    async def reconcile_active_tickets(self, guild, owner, kind):
+        for row in active_tickets(await self.store.read(), owner, kind):
+            try:
+                channel = await self.verify_ticket_channel(row, guild)
+                if channel is None:
+                    await self.record_missing_channel(row)
+                elif row["state"] == "creating":
+                    await self.store.update(lambda state: get_ticket(state, row["id"]).update(channel=str(channel.id)))
+                    await self.refresh(channel, {**row, "state": "open"})
+                    await self.store.update(lambda state: get_ticket(state, row["id"]).update(state="open"))
+            except (discord.HTTPException, CharacterError, TimeoutError):
+                LOG.exception("Falha ao verificar o canal do ticket %s.", protocol(row))
+                raise CharacterError("Não consegui verificar seus tickets agora. Tente novamente em instantes.") from None
+
+    async def record_missing_channel(self, row):
+        if row["state"] == "creating":
+            await self.store.update(lambda state: get_ticket(state, row["id"]).update(state="failed"))
+        else:
+            await self.complete_closure(row, channel_missing=True)
+            if row["state"] == "closing" and not row.get("archived"):
+                LOG.warning("Canal do ticket %s desapareceu antes de a transcrição ser arquivada.", protocol(row))
+        LOG.info("Canal ausente confirmado no Discord | ticket=%s | estado anterior=%s",
+                 protocol(row), row["state"])
+
     async def open_ticket(self, interaction, kind, reason):
         if interaction.guild_id != GUILD_ID or interaction.channel_id != SUPPORT or kind not in CATEGORIES:
             raise CharacterError("Painel de atendimento inválido.")
@@ -243,6 +305,7 @@ class Tickets(commands.Cog):
             raise CharacterError(f"A categoria {CATEGORIES[kind]} está indisponível. Avise a staff.")
         async with self.lock:
             owner = str(interaction.user.id)
+            await self.reconcile_active_tickets(guild, owner, kind)
             row = await self.store.update(lambda state: reserve_ticket(state, owner, kind, reason))
             channel = None
             try:
@@ -255,7 +318,8 @@ class Tickets(commands.Cog):
                     channel_name(kind, interaction.user.name, owner), category=category, overwrites=overwrites,
                     topic=f"{protocol(row)} • {CATEGORIES[kind]}", reason="Atendimento GBRP",
                 )
-                row.update(channel=str(channel.id), state="open")
+                await self.store.update(lambda state: get_ticket(state, row["id"]).update(channel=str(channel.id)))
+                row = {**row, "channel": str(channel.id), "state": "open"}
                 message = await channel.send(
                     content=f"🔔 <@{owner}>", embed=ticket_card(row, interaction.user.display_avatar.url),
                     view=self.controls(row),
@@ -265,9 +329,13 @@ class Tickets(commands.Cog):
                 await self.store.update(lambda state: tickets(state)["items"].update({str(row["id"]): row}))
             except Exception:
                 if channel:
-                    with log_discord_failure(LOG, "Falha ao remover canal após erro de criação do ticket."):
-                        await channel.delete()
-                await self.store.update(lambda state: tickets(state)["items"][str(row["id"])].update(state="failed"))
+                    try:
+                        with suppress(discord.NotFound):
+                            await channel.delete()
+                    except discord.HTTPException:
+                        LOG.exception("Falha ao remover canal após erro de criação do ticket %s.", protocol(row))
+                    else:
+                        await self.store.update(lambda state: get_ticket(state, row["id"]).update(state="failed"))
                 raise
             return row
 
@@ -387,26 +455,34 @@ class Tickets(commands.Cog):
         if row["state"] != "closing" or closure_runs_at(row) > timestamp():
             return
         ticket_id = row["id"]
-        try:
-            channel = await self.channel(row["channel"])
-        except discord.NotFound:
-            if not row.get("archived"):
-                raise
-        else:
-            if not row.get("closeNotice"):
-                await self.notify_closure(channel, row)
-                return
-            if not row.get("archived"):
-                await self.toggle_writing(channel, row, False)
-                await self.transcript(channel, row)
-                await self.store.update(lambda state: get_ticket(state, ticket_id).update(archived=True))
-            with suppress(discord.NotFound):
-                await channel.delete(reason=f"GBRP • Encerramento agendado de {protocol(row)}")
-        await self.store.update(lambda state: get_ticket(state, ticket_id).update(
-            state="closed", closedAt=timestamp(), deletedAt=timestamp(), closedBy=row["closeRequestedBy"],
-            reviewHandler=row.get("handler") or row["closeRequestedBy"], closeRetryAt=0,
-        ))
+        channel = await self.verify_ticket_channel(row)
+        if channel is None:
+            await self.record_missing_channel(row)
+            return
+        if not row.get("closeNotice"):
+            await self.notify_closure(channel, row)
+            return
+        if not row.get("archived"):
+            await self.toggle_writing(channel, row, False)
+            await self.transcript(channel, row)
+            await self.store.update(lambda state: get_ticket(state, ticket_id).update(archived=True))
+        with suppress(discord.NotFound):
+            await channel.delete(reason=f"GBRP • Encerramento agendado de {protocol(row)}")
+        await self.complete_closure(row)
         LOG.info("Ticket %s encerrado e excluído após arquivar a transcrição.", protocol(row))
+
+    async def complete_closure(self, row, *, channel_missing=False):
+        def close(state):
+            current = get_ticket(state, row["id"])
+            if current["state"] not in {"open", "closing"}:
+                return
+            author = current.get("closeRequestedBy")
+            now = timestamp()
+            current.update(state="closed", closedAt=now, deletedAt=now, closedBy=author,
+                           reviewHandler=current.get("handler") or author, closeRetryAt=0)
+            if channel_missing:
+                current["closeChannelMissing"] = True
+        await self.store.update(close)
 
     async def run_closures(self):
         await self.bot.wait_until_ready()
@@ -474,6 +550,9 @@ class Tickets(commands.Cog):
             elif action == "reopen":
                 if row["state"] != "closed" or row.get("deletedAt"):
                     raise CharacterError("Apenas um ticket encerrado com canal existente pode ser reaberto.")
+                owner, kind = str(row["owner"]), row["cat"]
+                await self.reconcile_active_tickets(interaction.guild, owner, kind)
+                require_no_active_ticket(await self.store.read(), owner, kind)
                 await self.toggle_writing(channel, row, True)
                 row.update(state="open", reopenedAt=timestamp(), reopenedBy=str(interaction.user.id))
                 row.pop("closeTranscriptStarted", None)
