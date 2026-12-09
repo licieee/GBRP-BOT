@@ -7,6 +7,7 @@ import discord
 
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.session import STAFF_ONLY, Session, poll_fields, weather
+from python_bot.cogs.session_cards import CLOSED_RED, EMBED_VERSION, OPEN_GREEN, VOTING_BLUE
 from python_bot.config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, STAFF_ROLES, VOTE_CHANNEL
 
 POLL_INPUT = {"hora1": "19", "hora2": "20h30", "hora3": "21:30", "temperatura": "8,5"}
@@ -66,7 +67,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     def interaction(self, *, staff=False, member_id=5, message=None):
         return SimpleNamespace(
-            guild_id=GUILD_ID, channel_id=VOTE_CHANNEL, message=message,
+            guild_id=GUILD_ID, guild=self.channels[VOTE_CHANNEL].guild, channel_id=VOTE_CHANNEL, message=message,
             user=SimpleNamespace(id=member_id, bot=False,
                                  roles=[SimpleNamespace(id=next(iter(STAFF_ROLES)))] if staff else []),
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock()),
@@ -79,7 +80,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         denied.response.send_message.assert_awaited_once_with(STAFF_ONLY, ephemeral=True)
         allowed = self.interaction(staff=True)
         await Session.open_panel.callback(self.cog, allowed)
-        panel = allowed.response.send_message.await_args.kwargs["view"]
+        allowed.response.defer.assert_awaited_once_with(ephemeral=True)
+        sent = allowed.edit_original_response.await_args.kwargs
+        self.assertEqual(sent["embed"].title, "📡 Central da equipe")
+        self.assertEqual(sent["embed"].colour.value, VOTING_BLUE)
+        self.assertIn("🗳️ Planejar a próxima sessão", [field.name for field in sent["embed"].fields])
+        panel = sent["view"]
         self.assertEqual(len(panel.children), 5)
         self.assertFalse(await panel.interaction_check(denied))
         await panel.open_poll.callback(allowed)
@@ -97,6 +103,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call["allowed_mentions"].to_dict(), {"parse": [], "users": [DEVELOPER_ID]})
         self.assertEqual([item.label for item in call["view"].children], ["19:00", "20:30", "21:30"])
         self.assertTrue(all("**0%** · 0 votos" in item.value for item in call["embed"].fields))
+        self.assertEqual(call["embed"].colour.value, VOTING_BLUE)
         self.assertIn("🥶", call["embed"].description)
         self.assertEqual(call["embed"].thumbnail.url, "https://cdn.example/brasao.png")
         self.assertTrue(call["view"].is_persistent())
@@ -118,6 +125,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.channels[VOTE_CHANNEL].send.assert_awaited_once()
         await self.cog.apply_action(staff, "resultado")
         card = self.channels[VOTE_CHANNEL].send.await_args.kwargs["embed"]
+        self.assertEqual(card.colour.value, VOTING_BLUE)
         self.assertIn("**67%** · 2 votos", card.fields[2].value)
         self.assertIn("21:30", card.fields[-1].value)
         self.assertNotIn(poll.id, self.messages[VOTE_CHANNEL])
@@ -153,6 +161,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.apply_action(staff, "online")
         self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 22])
         self.assertIn("Sessão iniciada", self.messages[VOTE_CHANNEL][22].embeds[0].title)
+        for channel, message_id in ((SSU_CHANNEL, 11), (VOTE_CHANNEL, 22)):
+            self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, OPEN_GREEN)
+        self.assertEqual(staff.edit_original_response.await_args.kwargs["embed"].colour.value, OPEN_GREEN)
         self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
         self.assertEqual(self.channels[SSU_CHANNEL].send.await_args.kwargs["content"], f"🔔 <@{DEVELOPER_ID}>")
         await self.cog.apply_action(staff, "offline")
@@ -160,8 +171,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 23])
         self.assertIn("Sessão encerrada", self.messages[SSU_CHANNEL][12].embeds[0].title)
         self.assertIn("Sessão offline", self.messages[VOTE_CHANNEL][23].embeds[0].title)
+        for channel, message_id in ((SSU_CHANNEL, 12), (VOTE_CHANNEL, 23)):
+            self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, CLOSED_RED)
+        self.assertEqual(staff.edit_original_response.await_args.kwargs["embed"].colour.value, CLOSED_RED)
         self.assertIn("em breve", self.messages[VOTE_CHANNEL][23].embeds[0].description)
         self.assertEqual({key: self.state[key] for key in self.initial}, self.initial)
+
+    async def test_restart_applies_new_embed_to_both_existing_status_notices(self):
+        await self.cog.apply_action(self.interaction(staff=True), "online")
+        for posted in self.state["sessaoTeste"]["publicados"].values():
+            posted.pop("versaoVisual")
+        restarted = Session(self.bot, self.store)
+        self.assertTrue(await restarted.sync())
+        for posted in self.state["sessaoTeste"]["publicados"].values():
+            self.assertEqual(posted["versaoVisual"], EMBED_VERSION)
+        self.assertEqual(self.edits.await_count, 2)
+        for channel in self.channels.values():
+            channel.send.assert_awaited_once()
+        self.assertTrue(await restarted.sync())
+        self.assertEqual(self.edits.await_count, 2)
 
     async def test_cancel_ends_the_poll_without_a_result(self):
         staff = self.interaction(staff=True)
