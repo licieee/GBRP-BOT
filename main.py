@@ -7,6 +7,10 @@ import os
 import discord
 from discord.ext import commands
 
+from python_bot.cogs.discipline import Discipline
+from python_bot.cogs.documents import Documents
+from python_bot.cogs.police import Police
+from python_bot.cogs.rg import RG
 from python_bot.cogs.rg_photo import RGPhoto
 from python_bot.cogs.ssu import SSU
 from python_bot.cogs.whitelist import Whitelist
@@ -14,23 +18,26 @@ from python_bot.config import DatabaseSettings, GUILD_ID
 from python_bot.storage import MySQLStorage
 
 GUILD = discord.Object(id=GUILD_ID)
-COGS = (RGPhoto, SSU, Whitelist)
+COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents)
 log = logging.getLogger(__name__)
 
 
+def command_paths(command, prefix=()):
+    path = (*prefix, command.name)
+    if isinstance(command, discord.app_commands.Group):
+        return {key for child in command.commands for key in command_paths(child, path)}
+    return {path}
+
+
 def python_command_keys():
-    keys = set()
-    for cog in COGS:
-        group = cog.__cog_group_name__
-        if cog.__cog_is_app_commands_group__:
-            keys.update((group, command.name) for command in cog.__cog_app_commands__)
-        else:
-            for command in cog.__cog_app_commands__:
-                if isinstance(command, discord.app_commands.Group):
-                    keys.update((command.name, child.name) for child in command.commands)
-                else:
-                    keys.add((command.name,))
-    return keys
+    return {
+        path
+        for cog in COGS
+        for command in cog.__cog_app_commands__
+        for path in command_paths(
+            command, (cog.__cog_group_name__,) if cog.__cog_is_app_commands_group__ else ()
+        )
+    }
 
 
 def registered_command_keys(commands):
@@ -77,26 +84,45 @@ class GBRPBot(commands.Bot):
         self.store = store
 
     async def setup_hook(self):
+        log.info("Inicializando GBRP. MySQL conectado.")
+        self.failed_cogs = []
+        for cog in COGS:
+            try:
+                await self.add_cog(cog(self, self.store), guild=GUILD)
+            except Exception:
+                self.failed_cogs.append(cog.__name__)
+                log.exception("Falha ao carregar cog %s.", cog.__name__)
+            else:
+                log.info("Cog carregado: %s.", cog.__name__)
+        if not self.cogs:
+            raise RuntimeError("Nenhum cog foi carregado. Confira os erros de inicialização no log.")
+
+        local = self.tree.get_commands(guild=GUILD, type=discord.AppCommandType.chat_input)
+        available = {path for command in local for path in command_paths(command)}
         active = registered_command_keys(await self.tree.fetch_commands(guild=GUILD))
-        missing = active - python_command_keys()
+        missing = active - available
         protected_groups = {path[0] for path in missing}
         if missing:
             names = ", ".join("/" + " ".join(command) for command in sorted(missing))
             log.warning("Comandos ainda sem implementação Python, preservados no Discord: %s.", names)
-        for cog in COGS:
-            await self.add_cog(cog(self, self.store), guild=GUILD)
 
         synced = 0
-        for command in self.tree.get_commands(guild=GUILD, type=discord.AppCommandType.chat_input):
+        for command in local:
             if command.name in protected_groups:
                 continue
-            # Individual upserts preserve other commands and subcommands of mixed groups.
-            await self.http.upsert_guild_command(self.application_id, GUILD.id, command.to_dict(self.tree))
-            synced += 1
+            try:
+                await self.http.upsert_guild_command(self.application_id, GUILD.id, command.to_dict(self.tree))
+            except discord.HTTPException:
+                log.exception("Falha ao sincronizar /%s.", command.name)
+            else:
+                synced += 1
         log.info("%d comandos Python sincronizados. Grupos legados preservados.", synced)
 
     async def on_ready(self):
-        log.info("Bot conectado como %s.", self.user)
+        log.info(
+            "GBRP inicializado como %s. Cogs ativos: %s. Falhas de carregamento: %s.",
+            self.user, ", ".join(self.cogs), ", ".join(self.failed_cogs) or "nenhuma",
+        )
 
 
 async def run():
