@@ -18,6 +18,7 @@ from .config import DatabaseSettings
 T = TypeVar("T")
 State = dict[str, Any]
 ATTACHMENT_CHUNK = 1024 * 1024
+STARTUP_CONNECTION_DELAYS = (0, 1, 3, 8, 15)
 LOG = logging.getLogger(__name__)
 CONNECTION_ERRORS = {
     errorcode.CR_CONNECTION_ERROR, errorcode.CR_CONN_HOST_ERROR, errorcode.CR_SERVER_GONE_ERROR,
@@ -25,8 +26,12 @@ CONNECTION_ERRORS = {
 }
 
 
+class MySQLHostUnresolved(RuntimeError):
+    pass
+
+
 def connection_lost(error: BaseException) -> bool:
-    return isinstance(error, (ConnectionError, ReadTimeoutError, WriteTimeoutError, TimeoutError)) or (
+    return isinstance(error, (ConnectionError, MySQLHostUnresolved, ReadTimeoutError, WriteTimeoutError, TimeoutError)) or (
         isinstance(error, Error) and error.errno in CONNECTION_ERRORS
     ) or (
         isinstance(error, OperationalError) and error.msg.rstrip(".") == "MySQL Connection not available"
@@ -61,8 +66,23 @@ class MySQLStorage:
         self._mutex = asyncio.Lock()
 
     async def __aenter__(self):
-        await self._open()
-        return self
+        for attempt, delay in enumerate(STARTUP_CONNECTION_DELAYS, 1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                await self._open()
+            except Exception as error:
+                if not connection_lost(error) or attempt == len(STARTUP_CONNECTION_DELAYS):
+                    raise
+                LOG.warning(
+                    "MySQL indisponível na inicialização | host=%s:%s | tentativa=%d/%d | próxima em %s s | %s",
+                    self.settings.host, self.settings.port, attempt, len(STARTUP_CONNECTION_DELAYS),
+                    STARTUP_CONNECTION_DELAYS[attempt], error,
+                )
+            else:
+                if attempt > 1:
+                    LOG.info("Conexão inicial com o MySQL recuperada na tentativa %d.", attempt)
+                return self
 
     async def _open(self):
         settings = self.settings
@@ -73,7 +93,7 @@ class MySQLStorage:
                 charset="utf8mb4", connection_timeout=8, read_timeout=20, write_timeout=20,
             )
         except socket.gaierror:
-            raise RuntimeError(
+            raise MySQLHostUnresolved(
                 f"Não foi possível resolver o host MySQL {settings.host}:{settings.port}. "
                 "Confira o campo Host em Banco de dados → Visão geral → Conexão privada "
                 "e a DATABASE_URL. Ative a VLAN no app, use o mesmo cluster do banco "
@@ -108,7 +128,7 @@ class MySQLStorage:
                     LOG.info("Conexão MySQL restabelecida e bloqueio do bot adquirido.")
                 yield self._connection
             except Exception as error:
-                if connection_lost(error):
+                if connection_lost(error) and self._connection is not None:
                     LOG.warning("Conexão MySQL perdida durante operação. A sessão será reaberta.", exc_info=True)
                     await self._drop_connection()
                 raise

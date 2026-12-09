@@ -66,8 +66,11 @@ python -m unittest discover -s python_bot/tests -v
 
 ## Falha de resolução do host MySQL
 
-Se o log indicar `Name or service not known`, abra **Banco de dados →
-Visão geral → Conexão privada** e compare o campo **Host** com o hostname
+Na inicialização, o bot faz até cinco tentativas de conexão com o MySQL
+se houver falha de rede. As próximas tentativas aparecem no log.
+
+Se o log continuar indicando `Não foi possível resolver o host MySQL`,
+abra **Banco de dados → Visão geral → Conexão privada** e compare o campo **Host** com o hostname
 em `DATABASE_URL`. Use o valor exato exibido pelo painel. Em seguida,
 confirme que o banco está online, que a VLAN está ativa no aplicativo
 e que ambos estão no mesmo cluster. Depois de corrigir a variável,
