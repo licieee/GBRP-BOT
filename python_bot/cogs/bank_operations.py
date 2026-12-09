@@ -239,11 +239,22 @@ def settle_dividend(e, row, now):
     return receipts
 
 
+def faction_suspended(state, key, now):
+    owner, _ = owner_and_slot(key)
+    return any(
+        row.get("tipo") == "suspensao" and str(row.get("alvo")) == str(owner)
+        and row.get("estado") == "ativa" and not (row.get("revogada") or row.get("arquivada") or row.get("encerradaEm"))
+        and (not (end := row.get("prazoEm") or row.get("terminaEm") or row.get("encerraEm")) or end > now)
+        for row in state.get("disciplina", {}).get("registros", {}).values()
+    )
+
+
 def start_conversion(state, key, number, cid, amount, actor, now):
     e = economy(state)
     a = personal_account(state, key, number)
     c = company_for(e, cid)
-    if locked(a) or a.get("carteiraFaccaoRemovidaEm") or not company_access(c, actor) or company_status(c) != "ativa":
+    if (str(owner_and_slot(key)[0]) != str(actor) or locked(a) or a.get("carteiraFaccaoRemovidaEm")
+            or faction_suspended(state, key, now) or not company_access(c, str(actor)) or company_status(c) != "ativa"):
         raise CharacterError("Conta, carteira ou empresa sem autorização para a operação.")
     if any(row.get("status") in CONVERTING and (str(row["uid"]) == key or row["empresa"] == cid)
            for row in e["lavagens"].values()):
@@ -287,7 +298,7 @@ def cancel_conversion(e, row, now, actor, *, refund=True):
     return ledger(e, "operacao_rp_cancelada", key, refund_amount, conta=str(a["numero"]), operacao=row["id"], moeda="suja")
 
 
-def settle_conversion(e, row, now):
+def settle_conversion(e, row, now, *, suspended=False):
     key = str(row["uid"])
     a, company = e["contas"].get(key), e["empresas"].get(row["empresa"])
     if not a or row.get("conta") and str(a["numero"]) != str(row["conta"]):
@@ -299,7 +310,7 @@ def settle_conversion(e, row, now):
     gross = row["liquido"] * due // count
     amount = gross - (row.get("creditado") or 0)
     fee = row["valor"] - row["liquido"]
-    if (locked(a) or company_status(company) != "ativa" or not 0 <= amount <= MAX_BALANCE - a["saldo"]
+    if (locked(a) or suspended or company_status(company) != "ativa" or not 0 <= amount <= MAX_BALANCE - a["saldo"]
             or due == count and fee > MAX_BALANCE - company["saldo"]):
         row["status"] = "retido"
         return []
@@ -370,5 +381,5 @@ def tick(state, now):
             receipts.append(ledger(e, "manutencao_empresa", str(c["owner"]), -paid, empresa=c["id"]))
     for row in e["lavagens"].values():
         if row.get("status") in CONVERTING:
-            receipts.extend(settle_conversion(e, row, now))
+            receipts.extend(settle_conversion(e, row, now, suspended=faction_suspended(state, str(row["uid"]), now)))
     return publish, receipts
