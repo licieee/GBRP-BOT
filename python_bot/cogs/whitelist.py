@@ -6,7 +6,7 @@ import discord
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, STAFF_ROLES
-from ..presentation import embed_card
+from ..presentation import ACCENTS, embed_card, recolour_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
 from .rg_photo import CampaignError, image_ext
@@ -315,10 +315,11 @@ class Whitelist(commands.Cog):
                         denied[user_id] = time.time()
 
                 await self.store.update(record_decision)
-            embed = message.embeds[0].copy()
             result = "aprovado" if approve else "negado"
-            embed.colour = 0x2ECC71 if approve else 0xE74C3C
-            embed.add_field(name="Resultado", value=f"{result.capitalize()} por {interaction.user.mention}")
+            embed = recolour_card(
+                message.embeds[0], section="Whitelist", colour=ACCENTS["success" if approve else "danger"],
+            )
+            embed.add_field(name="📌 Resultado", value=f"**{result.upper()}** • {interaction.user.mention}", inline=False)
             if reason:
                 embed.add_field(name="Motivo da negativa", value=reason)
             with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):

@@ -9,7 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID, STAFF_ROLES
-from ..presentation import display_time, embed_card
+from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from .discipline import DISCIPLINE_ROLES
 from .rg import CharacterError, SLOTS, choose_slot, mention_character
@@ -372,15 +372,17 @@ class Economy(commands.Cog):
         card = embed_card(
             section="Banrisul RP", title="🏦 Conta digital", protocol=str(account["numero"]),
             description=f"**{account.get('nome', 'Cidadão')}** • {mention_character(key)}",
-            colour=0xEF5757 if locked(account) else None,
+            colour=ACCENTS["danger"] if locked(account) else None,
         )
+        card.add_field(name="💰 Saldo disponível", value=f"**{funds(available(account))}**", inline=False)
         for label, value in (
-            ("🪪 Registro", account.get("rg", "—")), ("Agência", account.get("agencia", "0001")),
-            ("Chave PIX RP", f"`{account.get('pix', '—')}`"), ("Saldo disponível", funds(available(account))),
-            ("Saldo total", funds(account.get("saldo", 0))), ("Reservas", funds(account.get("reservado", 0))),
-            ("Situação", "Bloqueada judicialmente" if locked(account) else "Ativa"), ("Multas", str(len(fines))),
+            ("📌 Situação", "🔴 Bloqueada judicialmente" if locked(account) else "🟢 Ativa"),
+            ("💵 Saldo total", funds(account.get("saldo", 0))), ("🔒 Reservas", funds(account.get("reservado", 0))),
+            ("🪪 RG", f"`{account.get('rg', '—')}`"), ("🏦 Agência", f"`{account.get('agencia', '0001')}`"),
+            ("🚨 Multas pendentes", str(len(fines))),
         ):
             card.add_field(name=label, value=value)
+        card.add_field(name="🔑 Chave PIX RP", value=f"`{account.get('pix', '—')}`", inline=False)
         await interaction.edit_original_response(embed=card, view=BankView(self, interaction.user.id, key, account, fines))
 
     @banco.command(name="consultar", description="Consultar conta bancária privada")
@@ -414,7 +416,7 @@ class Economy(commands.Cog):
             return await respond(interaction, "Acesso exclusivo a empresários e staff.")
         e = economy(await self.store.read())
         uid = str(interaction.user.id)
-        card = embed_card(section="Banrisul RP", title="🏢 Central empresarial")
+        card = embed_card(section="Empresas RP", title="🏢 Central empresarial")
         entries = [
             row for row in e["empresas"].values() if not row.get("excluidoEm") and
             (str(row.get("owner")) == uid or uid in (row.get("membros") or []) or in_roles(interaction, STAFF))
@@ -435,7 +437,7 @@ class Economy(commands.Cog):
         if not in_roles(interaction, STAFF | {FACTION}):
             return await respond(interaction, "Acesso exclusivo a faccionados registrados e staff.")
         e = economy(await self.store.read())
-        card = embed_card(section="Banrisul RP", title="Carteira de facção")
+        card = embed_card(section="Facções RP", title="Carteira de facção")
         uid = str(interaction.user.id)
         account = e["contas"].get(uid)
         if in_roles(interaction, {FACTION}) and account and not account.get("carteiraFaccaoRemovidaEm"):

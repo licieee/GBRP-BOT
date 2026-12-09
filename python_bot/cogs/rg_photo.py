@@ -64,21 +64,21 @@ def image_ext(data: bytes) -> str:
 
 def rg_embed(record, key, title):
     owner, slot = owner_and_slot(key)
-    embed = embed_card(section="Identidade civil", title=title, colour=0x008080)
+    embed = embed_card(
+        section="Identidade civil", title=title, protocol=record["numero"],
+        description=f"**{discord.utils.escape_markdown(str(record.get('nome') or '—')[:120])}**"
+                    f"\n👤 <@{owner}>  •  Personagem **{slot}**",
+    )
     for field, value in (
-        ("Nome completo", record.get("nome") or "?"),
-        ("Nº do RG", record["numero"]),
-        ("CPF", record.get("cpf")),
-        ("Nascimento", record.get("nascimento") or "?"),
-        ("Gênero", record.get("genero") or "—"),
-        ("Nacionalidade", record.get("nacionalidade") or "—"),
-        ("Estado civil", record.get("estado_civil") or "—"),
-        ("Tipo sanguíneo", record.get("sangue") or "—"),
-        ("Cidadão", f"<@{owner}>"),
-        ("Personagem", str(slot)),
+        ("🪪 Nº do RG", f"`{record['numero']}`"),
+        ("🔢 CPF RP", record.get("cpf")),
+        ("📅 Nascimento", record.get("nascimento")),
+        ("Gênero", record.get("genero")),
+        ("Nacionalidade", record.get("nacionalidade")),
+        ("Estado civil", record.get("estado_civil")),
+        ("🩸 Tipo sanguíneo", record.get("sangue")),
     ):
-        if value:
-            embed.add_field(name=field, value=str(value), inline=False)
+        embed.add_field(name=field, value=str(value or "—")[:250])
     return embed
 
 

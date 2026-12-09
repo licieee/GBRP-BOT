@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, RG_REVIEW_ROLE, STAFF_ROLES
-from ..presentation import display_time, embed_card
+from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView
 from ..storage import MySQLStorage
 from .rg_photo import MAX_BYTES, timestamp
@@ -412,9 +412,13 @@ def discipline(state):
 
 def punishment_card(record, avatar=None):
     label = status(record)
+    colour = {
+        "Ativa": ACCENTS["danger"], "Em processamento": ACCENTS["warning"],
+        "Falha na aplicação": ACCENTS["danger"], "Cumprida": ACCENTS["success"],
+    }.get(label, ACCENTS["neutral"])
     card = embed_card(section="Registro disciplinar", title=f"⚖️ PUNIÇÃO DISCIPLINAR • {record['id']}",
                       protocol=record["id"], description="Registro oficial da equipe de moderação.",
-                      colour=0xEF5757 if label == "Ativa" else 0x7D8997, thumbnail=avatar)
+                      colour=colour, thumbnail=avatar)
     for name, value, inline in (
         ("🆔 ID da punição", f"`{record['id']}`", False),
         ("📌 Situação", f"**{label.upper()}**", True),

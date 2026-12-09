@@ -3,12 +3,13 @@ import io
 import re
 import unicodedata
 from contextlib import suppress
+from datetime import datetime, timezone
 
 import discord
 from discord.ext import commands
 
 from ..config import GUILD_ID
-from ..presentation import display_time, embed_card
+from ..presentation import ACCENTS, embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .discipline import DISCIPLINE_ROLES
 from .economy import Form, OwnedView, in_roles
@@ -22,6 +23,7 @@ TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
 
 
+TICKET_COLOURS = {"denuncia": 0xF06469, "apelacao": 0xEDB858, "tecnico": 0x579EF5, "outros": 0x3ABDF1}
 CATEGORY_PREFIX = {"denuncia": "report", "apelacao": "apelacao", "tecnico": "suporte", "outros": "outros"}
 CATEGORY_GUIDE = {
     "denuncia": "Informe os envolvidos, descreva o ocorrido e anexe prints ou vídeos relevantes.",
@@ -65,26 +67,30 @@ def reserve_ticket(state, owner, kind, reason):
     return row
 
 
-def ticket_card(row):
+def ticket_card(row, avatar=None):
     kind = row.get("cat")
     category = CATEGORIES.get(kind, CATEGORIES["outros"])
     _, label = category.split(" ", 1)
     opening = row["state"] == "open"
-    status = {"open": "Em atendimento" if row.get("handler") else "Aguardando a staff",
-              "closed": "Encerrado", "closing": "Encerrando"}.get(row["state"], row["state"])
+    status = {"open": "🔵 Em atendimento" if row.get("handler") else "🟡 Aguardando a staff",
+              "closed": "🟢 Encerrado", "closing": "🟡 Encerrando"}.get(row["state"], row["state"])
+    colour = TICKET_COLOURS.get(kind, TICKET_COLOURS["outros"]) if opening else ACCENTS["success"]
+    if row["state"] == "closing":
+        colour = ACCENTS["warning"]
+    title_icon = category.split(" ", 1)[0]
     card = embed_card(
-        section="Central de atendimento", title=f"🎫 CENTRAL DE ATENDIMENTO • {label.upper()}",
-        protocol=protocol(row), colour=0x239FDB if opening else 0x29A884,
+        section="Central de atendimento", title=f"{title_icon} CENTRAL DE ATENDIMENTO • {label.upper()}",
+        protocol=protocol(row), colour=colour, thumbnail=avatar,
+        timestamp=datetime.fromtimestamp(row["created"] / 1000, timezone.utc) if row.get("created") else None,
         description=(
             f"> **Cidadão:** <@{row['owner']}>\n> **ID Discord:** `{row['owner']}`"
             + (f"\n\n{CATEGORY_GUIDE.get(kind, CATEGORY_GUIDE['outros'])}\n"
                "A equipe de suporte responderá por aqui." if opening else "")
         ),
     )
-    card.add_field(name="📄 Solicitação", value=str(row.get("reason") or row.get("motivo") or "—")[:1000], inline=False)
-    card.add_field(name="📌 Situação", value=status)
+    card.add_field(name="📌 Situação", value=f"**{status}**")
     card.add_field(name="🛡️ Responsável", value=f"<@{row['handler']}>" if row.get("handler") else "A definir")
-    card.add_field(name="📅 Abertura", value=display_time(row.get("created")))
+    card.add_field(name="📄 Solicitação", value=str(row.get("reason") or row.get("motivo") or "—")[:1000], inline=False)
     if row.get("result"):
         card.add_field(name="Resultado", value=str(row["result"])[:1000], inline=False)
     return card
@@ -195,7 +201,8 @@ class Tickets(commands.Cog):
                 )
                 row.update(channel=str(channel.id), state="open")
                 message = await channel.send(
-                    content=f"🔔 <@{owner}>", embed=ticket_card(row), view=self.controls(row),
+                    content=f"🔔 <@{owner}>", embed=ticket_card(row, interaction.user.display_avatar.url),
+                    view=self.controls(row),
                     allowed_mentions=discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False),
                 )
                 row["panel"] = str(message.id)
@@ -214,12 +221,16 @@ class Tickets(commands.Cog):
         if message_id:
             with suppress(discord.NotFound):
                 message = await channel.fetch_message(int(message_id))
-        if message:
-            # A mensagem antiga pode usar Components V2, que não aceita embed.
-            if not message.flags.components_v2:
-                await message.edit(embed=ticket_card(row), view=self.controls(row))
-                return
-        sent = await channel.send(embed=ticket_card(row), view=self.controls(row))
+        member = channel.guild.get_member(int(row["owner"]))
+        avatar = member.display_avatar.url if member else None
+        if not avatar and message and message.embeds:
+            avatar = message.embeds[0].thumbnail.url
+        card = ticket_card(row, avatar)
+        # A mensagem antiga pode usar Components V2, que não aceita embed.
+        if message and not message.flags.components_v2:
+            await message.edit(embed=card, view=self.controls(row))
+            return
+        sent = await channel.send(embed=card, view=self.controls(row))
         await self.store.update(lambda state: tickets(state)["items"][str(row["id"])].update(panel=str(sent.id)))
 
     async def transcript(self, channel, row):

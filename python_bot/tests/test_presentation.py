@@ -1,21 +1,54 @@
 import logging
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from main import GBRPBot, GUILD
 from python_bot.cogs.discipline import punishment_card
-from python_bot.presentation import COMMUNITY, embed_card
+import discord
+
+from python_bot.presentation import ACCENTS, COLORS, COMMUNITY, embed_card, recolour_card
 from python_bot.runtime_logging import ConsoleFormatter, interaction_failure
 
 
 class PresentationTests(unittest.IsolatedAsyncioTestCase):
     def test_embed_has_brand_header_and_respects_description_limit(self):
         card = embed_card(section="Identidade civil", title="RG", protocol="RG-01", description="x" * 6000)
-        self.assertIn("[IDENTIDADE CIVIL] • RG-01", card.description)
+        self.assertTrue(card.description.startswith("```ansi\n"))
+        visible = re.sub(r"\x1b\[[0-9;]+m", "", card.description)
+        self.assertIn("[IDENTIDADE CIVIL]  •  RG-01", visible)
         self.assertIn(COMMUNITY, card.footer.text)
         self.assertEqual(len(card.description), 4096)
         self.assertIsNotNone(card.colour)
+
+    def test_all_sections_have_matching_coloured_headers_and_nonzero_stripes(self):
+        for section, colour in COLORS.items():
+            with self.subTest(section=section):
+                card = embed_card(section=section)
+                payload = card.to_dict()
+                self.assertEqual(payload["color"], colour)
+                self.assertRegex(payload["description"], r"^`{3}ansi\n\x1b\[1;3[1-7]m")
+                self.assertIn(f"[{section.upper()}]", payload["description"])
+        fallback = embed_card(section="Whitelist", colour=discord.Colour.default())
+        self.assertEqual(fallback.to_dict()["color"], COLORS["Whitelist"])
+
+    def test_recolour_retains_original_content_and_recovery_marker(self):
+        legacy = discord.Embed(
+            title="Pedido", description=f"```ini\n[WHITELIST]\n{COMMUNITY}\n```\n\nTexto original",
+        )
+        legacy.set_footer(text="ID: 123")
+        legacy.set_thumbnail(url="https://example.com/avatar.png")
+        legacy.add_field(name="Resposta", value="Original")
+        red = recolour_card(legacy, section="Whitelist", colour=ACCENTS["danger"])
+        green = recolour_card(red, section="Whitelist", colour=ACCENTS["success"])
+        self.assertIn("\x1b[1;31m", red.description)
+        self.assertIn("\x1b[1;32m", green.description)
+        self.assertEqual(green.description.count(COMMUNITY), 1)
+        self.assertIn("Texto original", green.description)
+        self.assertEqual(green.thumbnail.url, legacy.thumbnail.url)
+        self.assertEqual(green.fields[0].value, "Original")
+        self.assertEqual(green.footer.text, "ID: 123")
 
     def test_punishment_layout_has_protocol_and_status_fields(self):
         card = punishment_card(dict(id="PUN-0039", estado="ativa", tipo="banimento", criadoEm=1922630400000,
