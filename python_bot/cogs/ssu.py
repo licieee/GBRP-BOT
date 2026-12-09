@@ -14,7 +14,7 @@ from discord.ext import commands, tasks
 from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
 from ..presentation import ACCENTS, embed_card, recolour_card
 from ..runtime_logging import LOG, log_discord_failure
-from ..storage import MySQLStorage
+from ..storage import MySQLStorage, connection_lost
 
 log = logging.getLogger(__name__)
 GUILD = discord.Object(id=GUILD_ID)
@@ -136,9 +136,15 @@ class SSU(commands.Cog):
     async def switch(self, on: bool) -> bool:
         async with self._announce_lock:
             next_status = "on" if on else "off"
-            if (await self.store.read()).get("ssu", {}).get("estado") == next_status:
-                return False
+            current = (await self.store.read()).get("ssu", {})
             channel = await self.channel(SSU_CHANNEL)
+            if current.get("estado") == next_status and current.get("mensagem_id"):
+                try:
+                    await channel.fetch_message(int(current["mensagem_id"]))
+                except discord.NotFound:
+                    log.info("Aviso SSU anterior removido. Publicando o estado %s novamente.", next_status)
+                else:
+                    return False
             lines = online_message(on).splitlines()[1:]
             card = embed_card(
                 section="Servidor e votação", title="📡 Servidor ativo" if on else "📡 Servidor desativado",
@@ -158,11 +164,23 @@ class SSU(commands.Cog):
 
             try:
                 await self.store.update(remember)
+            except Exception as error:
+                saved = {}
+                if connection_lost(error):
+                    # The server may have committed before the connection failed.
+                    try:
+                        saved = (await self.store.read()).get("ssu", {})
+                    except Exception:
+                        log.exception("Falha ao confirmar a gravação do aviso SSU %s.", message.id)
+                        raise error
+                if str(saved.get("mensagem_id")) != str(message.id):
+                    with log_discord_failure(LOG, "Falha ao remover aviso SSU que não foi salvo."):
+                        await message.delete()
+                    raise
+            try:
+                await self.clear_announcements()
             except Exception:
-                with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
-                    await message.delete()
-                raise
-            await self.clear_announcements()
+                log.exception("Aviso SSU publicado. A limpeza será retomada pelo agendador.")
             return True
 
     async def clear_announcements(self):
@@ -303,15 +321,28 @@ class SSU(commands.Cog):
 
     @ssu.command(name="on", description="Liga o SSU")
     async def on(self, interaction: discord.Interaction):
-        if await self.staff_command(interaction):
-            changed = await self.switch(True)
-            await interaction.edit_original_response(content="SSU ligado!" if changed else "SSU já estava ligado.")
+        await self.change_status(interaction, True)
 
     @ssu.command(name="off", description="Fecha o SSU")
     async def off(self, interaction: discord.Interaction):
-        if await self.staff_command(interaction):
-            changed = await self.switch(False)
-            await interaction.edit_original_response(content="SSU fechado!" if changed else "SSU já estava fechado.")
+        await self.change_status(interaction, False)
+
+    async def change_status(self, interaction, on):
+        if not await self.staff_command(interaction):
+            return
+        status = "ligado" if on else "fechado"
+        try:
+            changed = await self.switch(on)
+            text = f"SSU {status}!" if changed else f"SSU já estava {status}."
+        except VoteError as error:
+            log.warning("Canal indisponível para /ssu %s.", "on" if on else "off", exc_info=True)
+            text = str(error)
+        except Exception as error:
+            if not connection_lost(error):
+                raise
+            log.exception("Falha de conexão com o MySQL durante /ssu %s.", "on" if on else "off")
+            text = "O MySQL está indisponível. Tente mudar o status do SSU novamente em instantes."
+        await interaction.edit_original_response(content=text)
 
     @votacao.command(name="manual", description="Abre votação manual")
     @app_commands.describe(horarios="Ex: 13:00 17:30 18:30")

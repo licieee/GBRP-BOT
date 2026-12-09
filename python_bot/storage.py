@@ -3,18 +3,34 @@
 import asyncio
 import hashlib
 import json
+import logging
 import socket
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from typing import Any, BinaryIO, TypeVar
 
-from mysql.connector import ProgrammingError, errorcode
+from mysql.connector import Error, OperationalError, ProgrammingError, errorcode
 from mysql.connector.aio import connect
+from mysql.connector.errors import ReadTimeoutError, WriteTimeoutError
 
 from .config import DatabaseSettings
 
 T = TypeVar("T")
 State = dict[str, Any]
 ATTACHMENT_CHUNK = 1024 * 1024
+LOG = logging.getLogger(__name__)
+CONNECTION_ERRORS = {
+    errorcode.CR_CONNECTION_ERROR, errorcode.CR_CONN_HOST_ERROR, errorcode.CR_SERVER_GONE_ERROR,
+    errorcode.CR_SERVER_LOST, errorcode.CR_SERVER_LOST_EXTENDED, errorcode.ER_CLIENT_INTERACTION_TIMEOUT,
+}
+
+
+def connection_lost(error: BaseException) -> bool:
+    return isinstance(error, (ConnectionError, ReadTimeoutError, WriteTimeoutError, TimeoutError)) or (
+        isinstance(error, Error) and error.errno in CONNECTION_ERRORS
+    ) or (
+        isinstance(error, OperationalError) and error.msg.rstrip(".") == "MySQL Connection not available"
+    )
 
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS gbrp_estado (
@@ -45,6 +61,10 @@ class MySQLStorage:
         self._mutex = asyncio.Lock()
 
     async def __aenter__(self):
+        await self._open()
+        return self
+
+    async def _open(self):
         settings = self.settings
         try:
             self._connection = await connect(
@@ -62,15 +82,36 @@ class MySQLStorage:
         try:
             await self._initialize()
         except BaseException:
-            await self._connection.close()
-            self._connection = None
+            await self._drop_connection()
             raise
-        return self
 
     async def __aexit__(self, *_):
         async with self._mutex:
-            await self._connection.close()
-            self._connection = None
+            if self._connection is not None:
+                connection, self._connection = self._connection, None
+                await connection.close()
+
+    async def _drop_connection(self):
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            await connection.shutdown()
+
+    @asynccontextmanager
+    async def _session(self, *, check=False):
+        async with self._mutex:
+            try:
+                if check and self._connection is not None and not await self._connection.is_connected():
+                    LOG.warning("Conexão MySQL indisponível. Abrindo uma nova sessão.")
+                    await self._drop_connection()
+                if self._connection is None:
+                    await self._open()
+                    LOG.info("Conexão MySQL restabelecida e bloqueio do bot adquirido.")
+                yield self._connection
+            except Exception as error:
+                if connection_lost(error):
+                    LOG.warning("Conexão MySQL perdida durante operação. A sessão será reaberta.", exc_info=True)
+                    await self._drop_connection()
+                raise
 
     async def _initialize(self) -> None:
         # Same lock name as mysql-runtime.js for the private Discloud database.
@@ -108,27 +149,32 @@ class MySQLStorage:
             await cursor.execute("INSERT INTO gbrp_estado (id, payload) VALUES (1, %s)", (snapshot[0],))
 
     async def server_version(self) -> str:
-        async with self._mutex, await self._connection.cursor() as cursor:
+        async with self._session(check=True) as connection, await connection.cursor() as cursor:
             await cursor.execute("SELECT VERSION()")
             (version,) = await cursor.fetchone()
             return str(version)
 
     async def read(self) -> State:
-        async with self._mutex, await self._connection.cursor() as cursor:
-            await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1")
-            row = await cursor.fetchone()
-            if not row:
-                raise RuntimeError("Estado do bot ausente no MySQL.")
-            return decode_state(row[0])
+        for attempt in range(2):
+            try:
+                async with self._session() as connection, await connection.cursor() as cursor:
+                    await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1")
+                    row = await cursor.fetchone()
+                    if not row:
+                        raise RuntimeError("Estado do bot ausente no MySQL.")
+                    return decode_state(row[0])
+            except Exception as error:
+                if attempt or not connection_lost(error):
+                    raise
 
     async def update(
         self, mutate: Callable[[State], T], *, backup: str | None = None,
         attachments: dict[str, bytes | BinaryIO] | None = None,
     ) -> T:
-        async with self._mutex:
-            await self._connection.start_transaction()
+        async with self._session(check=True) as connection:
+            await connection.start_transaction()
             try:
-                async with await self._connection.cursor() as cursor:
+                async with await connection.cursor() as cursor:
                     await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1 FOR UPDATE")
                     row = await cursor.fetchone()
                     if not row:
@@ -157,18 +203,23 @@ class MySQLStorage:
                             await cursor.execute("DELETE FROM gbrp_backups WHERE id<=%s", old)
                     payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
                     await cursor.execute("UPDATE gbrp_estado SET payload=%s WHERE id=1", (payload.encode(),))
-                await self._connection.commit()
+                await connection.commit()
                 return value
-            except BaseException:
-                await self._connection.rollback()
+            except BaseException as error:
+                if not connection_lost(error):
+                    try:
+                        await connection.rollback()
+                    except Exception:
+                        LOG.exception("Falha no rollback do MySQL. Descartando a sessão.")
+                        await self._drop_connection()
                 raise
 
     async def save_attachment(self, key: str, payload: bytes) -> None:
-        async with self._mutex, await self._connection.cursor() as cursor:
+        async with self._session(check=True) as connection, await connection.cursor() as cursor:
             await cursor.execute("INSERT INTO gbrp_anexos (id, payload) VALUES (%s, %s)", (key, payload))
 
     async def read_attachment(self, key: str) -> bytes | None:
-        async with self._mutex, await self._connection.cursor() as cursor:
+        async with self._session(check=True) as connection, await connection.cursor() as cursor:
             await cursor.execute("SELECT payload FROM gbrp_anexos WHERE id=%s", (key,))
             row = await cursor.fetchone()
             return bytes(row[0]) if row else None
@@ -177,7 +228,7 @@ class MySQLStorage:
         """Copy the byte interval [start, end) of an attachment stored in chunks."""
         if not 0 <= start < end:
             raise ValueError("Intervalo de bytes inválido.")
-        async with self._mutex, await self._connection.cursor() as cursor:
+        async with self._session(check=True) as connection, await connection.cursor() as cursor:
             for index in range(start // ATTACHMENT_CHUNK, (end - 1) // ATTACHMENT_CHUNK + 1):
                 await cursor.execute("SELECT payload FROM gbrp_anexos WHERE id=%s", (f"{key}:{index}",))
                 row = await cursor.fetchone()
@@ -190,5 +241,5 @@ class MySQLStorage:
         return True
 
     async def remove_attachment(self, key: str) -> None:
-        async with self._mutex, await self._connection.cursor() as cursor:
+        async with self._session(check=True) as connection, await connection.cursor() as cursor:
             await cursor.execute("DELETE FROM gbrp_anexos WHERE id=%s", (key,))
