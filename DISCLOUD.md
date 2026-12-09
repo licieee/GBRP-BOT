@@ -42,3 +42,13 @@ em `DATABASE_URL`. Use o valor exato exibido pelo painel. Em seguida,
 confirme que o banco está online, que a VLAN está ativa no aplicativo
 e que ambos estão no mesmo cluster. Depois de corrigir a variável,
 faça rebuild do app. O importador precisa dessa mesma rede privada.
+
+## Snapshot inicial ausente
+
+Se o MySQL responder que `gbrp_v46_1_snapshot` não existe ou que o
+snapshot está ausente, execute primeiro o [importador independente](migration/README.md).
+Configure a mesma `DATABASE_URL` do bot no app temporário e coloque
+o `dados.json` original na raiz do ZIP privado do importador. Assim que
+o log indicar “Importação concluída e confirmada byte a byte no MySQL”,
+reinicie o bot. Na inicialização, ele copia o snapshot para o estado
+de execução, caso ainda não exista um estado ativo.
