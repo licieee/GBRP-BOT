@@ -168,7 +168,7 @@ class PhotoFields(LoggedModal):
     async def on_submit(self, interaction):
         if not form_allowed(interaction, self.original is not None):
             return await respond(interaction, "Você não tem permissão para alterar este RG.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             data = {**self.values, "sangue": self.blood.value.strip().upper()}
             if data["sangue"] not in BLOOD:
@@ -330,7 +330,7 @@ class RG(commands.Cog):
             return await respond(interaction, "Análise de RG restrita à staff no canal de revisão.")
         if reason == "":
             return await respond(interaction, "Informe o motivo.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             data = await self.store.read()
             found = next(((key, row) for key, row in data.get("rg_pendentes", {}).items()

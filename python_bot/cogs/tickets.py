@@ -226,7 +226,7 @@ class Tickets(commands.Cog):
             return await interaction.response.send_modal(Form("Encerrar atendimento", (
                 ("motivo", "Motivo do encerramento", 800, 1), ("resultado", "Resultado", 100, 1),
             ), close))
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             row = await self.checked_row(interaction, ticket_id)
             channel = await self.channel(row["channel"])

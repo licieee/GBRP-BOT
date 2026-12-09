@@ -101,7 +101,7 @@ class ReviewReason(LoggedModal):
             reason = self.motivo.value.strip()
             if not reason:
                 raise CampaignError("Informe o motivo da decisão.")
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
             await self.cog.decide(interaction, self.action, self.key, self.request_id, self.message, reason)
         except CampaignError as error:
             await self.cog.respond(interaction, str(error))

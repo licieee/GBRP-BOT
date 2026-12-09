@@ -75,7 +75,7 @@ class DraftView(OwnedView):
             await i.edit_original_response(embed=self.card(), view=self)
         await interaction.response.send_modal(Form("Título e conteúdo", (
             ("titulo", "Título", 150, 1), ("texto", "Conteúdo", 3000, 1),
-        ), save))
+        ), save, edit_source=True))
 
     @discord.ui.button(label="Adicionar seção", emoji="📑")
     async def section(self, interaction, _):
@@ -86,7 +86,7 @@ class DraftView(OwnedView):
             await i.edit_original_response(embed=self.card(), view=self)
         await interaction.response.send_modal(Form("Adicionar seção", (
             ("titulo", "Título", 120, 1), ("texto", "Conteúdo da seção", 950, 1),
-        ), add))
+        ), add, edit_source=True))
 
     @discord.ui.button(label="Adicionar link", emoji="🔗")
     async def link(self, interaction, _):
@@ -99,7 +99,7 @@ class DraftView(OwnedView):
             await i.edit_original_response(embed=self.card(), view=self)
         await interaction.response.send_modal(Form("Adicionar link", (
             ("rotulo", "Rótulo do link", 70, 1), ("url", "URL", 190, 1),
-        ), add))
+        ), add, edit_source=True))
 
     @discord.ui.button(label="Ver prévia", emoji="👁️")
     async def preview(self, interaction, _):
