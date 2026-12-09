@@ -123,7 +123,7 @@ class PoliceModal(LoggedModal):
         except CharacterError as error:
             return await interaction.response.send_message(str(error), ephemeral=True)
 
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         def mutate(state):
             section = police_section(state)
             rg = state["rgs"].get(self.key)

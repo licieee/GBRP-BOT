@@ -168,7 +168,7 @@ class PhotoFields(LoggedModal):
     async def on_submit(self, interaction):
         if not form_allowed(interaction, self.original is not None):
             return await respond(interaction, "Você não tem permissão para alterar este RG.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             data = {**self.values, "sangue": self.blood.value.strip().upper()}
             if data["sangue"] not in BLOOD:

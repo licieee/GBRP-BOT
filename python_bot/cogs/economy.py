@@ -213,9 +213,10 @@ class OwnedView(LoggedView):
 
 
 class Form(LoggedModal):
-    def __init__(self, title, fields, callback):
+    def __init__(self, title, fields, callback, *, edit_source=False):
         super().__init__(title=title, timeout=300)
         self.callback = callback
+        self.edit_source = edit_source
         self.fields = {}
         self.limits = {}
         for name, label, maximum, minimum in fields:
@@ -225,7 +226,10 @@ class Form(LoggedModal):
             self.limits[name] = (minimum, maximum, label)
 
     async def on_submit(self, interaction):
-        await interaction.response.defer(ephemeral=True)
+        message = interaction.message
+        edit_source = self.edit_source and message is not None and not message.flags.components_v2
+        # A modal opened by a component otherwise defers an edit of the source message.
+        await interaction.response.defer(ephemeral=True, thinking=not edit_source)
         try:
             values = {key: field.value.strip() for key, field in self.fields.items()}
             for key, (minimum, maximum, label) in self.limits.items():

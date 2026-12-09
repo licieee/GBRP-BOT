@@ -283,7 +283,7 @@ class Whitelist(commands.Cog):
             user_id, message = self.review_identity(interaction)
             if not approve and not reason:
                 raise WhitelistError("Informe o motivo da negativa.")
-            await interaction.response.defer(ephemeral=True)
+            await interaction.response.defer(ephemeral=True, thinking=True)
             async with self.lock:
                 state = await self.store.read()
                 if str(state.get("pendentes", {}).get(user_id)) != str(message.id):

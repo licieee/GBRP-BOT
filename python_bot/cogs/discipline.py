@@ -465,7 +465,7 @@ class ApplyModal(LoggedModal):
     async def on_submit(self, interaction):
         if not allowed_type(interaction, self.kind):
             return await respond(interaction, "Acesso disciplinar negado.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             await self.preview(interaction)
         except DisciplineError as error:
