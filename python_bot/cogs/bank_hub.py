@@ -10,7 +10,7 @@ from ..config import GUILD_ID
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .bank_admin import ADMIN, AdminBank
 from .bank_markets import markets
-from .bank_operations import pay_salary, personal_account, salary_cycle, tick
+from .bank_operations import pay_salary, personal_account, repair_legacy_rg_binding, salary_cycle, tick
 from .bank_organizations import OrganizationBank
 from .bank_personal import PersonalBank
 from .bank_ui import BankCard, DANGER, NO_MENTIONS, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
@@ -496,6 +496,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                 if not state.get("economia", {}).get("pythonEconomiaV46"):
                     await self.store.update(initialize, backup="migração economia V46")
                     LOG.info("[ECONOMIA] Registros V46 preservados e migração concluída.")
+                if await repair_legacy_rg_binding(self.store, state):
+                    LOG.info("[ECONOMIA] Vínculo de RG corrigido em uma conta legada.")
                 await self.upsert_bank(existing_only=True)
                 return
             except Exception:

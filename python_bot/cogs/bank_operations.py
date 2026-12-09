@@ -1,5 +1,7 @@
 """Administrative, payroll, company and faction transactions."""
 
+import hashlib
+import json
 import re
 from datetime import datetime, timedelta
 
@@ -15,11 +17,55 @@ LEVELS = {"baixa": (5_000_000, 5000), "media": (25_000_000, 15_000), "alta": (10
 CONVERTING = {"processando", "retido", "aguardando_desbloqueio", "aguardando_empresa"}
 
 
+# Fingerprint of the inconsistent owner, account, old RG and approved RG from the V46.1 snapshot.
+VERIFIED_RG_REBIND = "dc6419ea7306840e595ea97135fb281837cf36d4b4dca62369e794feb43164b5"
+
+
+def legacy_rg_binding(state, key=None):
+    accounts = state.get("economia", {}).get("contas", {})
+    profiles = state.get("rgs", {})
+    candidates = accounts.items() if key is None else [(key, accounts.get(key))]
+    for uid, account in candidates:
+        rg = profiles.get(uid)
+        if not account or str(account.get("uid")) != uid or not eligible(rg):
+            continue
+        old, approved = str(account.get("rg") or ""), str(rg["numero"])
+        if not old or old == approved or not rg.get("nome") or account.get("nome") != rg["nome"]:
+            continue
+        signature = json.dumps([uid, str(account.get("numero") or ""), old, approved], separators=(",", ":"))
+        if hashlib.sha256(signature.encode()).hexdigest() != VERIFIED_RG_REBIND:
+            continue
+        if any(k != uid and str(p.get("numero")) in {old, approved} for k, p in profiles.items()):
+            continue
+        if any(k != uid and str(a.get("rg")) in {old, approved} for k, a in accounts.items()):
+            continue
+        return uid, rg["numero"]
+    return None
+
+
+async def repair_legacy_rg_binding(store, state, key=None):
+    binding = legacy_rg_binding(state, key)
+    if binding is None:
+        return False
+    uid, number = binding
+
+    def repair(current):
+        if legacy_rg_binding(current, uid) != binding:
+            return False
+        current["economia"]["contas"][uid]["rg"] = number
+        return True
+
+    return await store.update(repair, backup="vinculo RG Banrisul")
+
+
+
 def personal_account(state, key, number=None):
     account = account_for(economy(state), key, number)
     rg = state.get("rgs", {}).get(key)
-    if not eligible(rg) or str(rg["numero"]) != str(account["rg"]):
-        raise CharacterError("Esta conta precisa estar vinculada a um RG aprovado.")
+    if not eligible(rg):
+        raise CharacterError("Este personagem precisa de um RG aprovado para acessar o Banrisul.")
+    if str(rg["numero"]) != str(account.get("rg")):
+        raise CharacterError("Seu RG está aprovado, mas a conta está vinculada a outro número de RG. Procure a administração.")
     return account
 
 
