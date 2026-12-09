@@ -12,6 +12,7 @@ from python_bot.cogs.casino import Casino
 from python_bot.cogs.discipline import Discipline, PENALTIES_BAN, PENALTIES_WARN
 from python_bot.cogs.documents import Documents
 from python_bot.cogs.economy import Economy
+from python_bot.cogs.functional_publications import FunctionalPublications
 from python_bot.cogs.panels import Panels
 from python_bot.cogs.police import Police
 from python_bot.cogs.rg import RG
@@ -25,7 +26,7 @@ from python_bot.presentation import COMMUNITY
 from python_bot.runtime_logging import configure_logging, console_block, install_asyncio_logger, interaction_failure
 
 GUILD = discord.Object(id=GUILD_ID)
-COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents, Economy, Casino, Announcements, Tickets, Panels)
+COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents, FunctionalPublications, Economy, Casino, Announcements, Tickets, Panels)
 log = logging.getLogger("GBRP.Bot")
 
 
