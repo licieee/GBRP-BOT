@@ -201,6 +201,9 @@ class Whitelist(commands.Cog):
     async def on_message(self, message):
         if message.guild or message.author.bot:
             return
+        discipline = self.bot.get_cog("Discipline")
+        if discipline and discipline.evidence.captures(message):
+            return
         uid = str(message.author.id)
         async with self.lock:
             state = await self.store.read()

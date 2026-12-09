@@ -83,6 +83,20 @@ o log indicar “Importação concluída e confirmada byte a byte no MySQL”,
 reinicie o bot. Na inicialização, ele copia o snapshot para o estado
 de execução, caso ainda não exista um estado ativo.
 
+## Provas de punições
+
+Em `/painel punicao`, escolha o membro e o tipo de punição e preencha o
+formulário. O bot abre uma DM para receber links e anexos em uma ou mais
+mensagens. A staff tem 10 minutos para usar **Revisar provas** e
+**Confirmar e publicar**. Cada registro aceita até oito provas, com até
+8 MB de anexos no total. Para arquivos maiores, envie um link acessível
+a quem precisa consultar a prova.
+
+O bot confere o cargo da staff ao confirmar e salva os anexos no MySQL
+junto com o registro. As provas confirmadas continuam disponíveis no
+histórico disciplinar. Se as mensagens diretas estiverem desativadas,
+habilite-as para o servidor e abra a punição novamente.
+
 ## Fechamento de tickets
 
 A staff pode fechar pelo próprio ticket. O comando `/painel ticket`

@@ -120,7 +120,10 @@ class MySQLStorage:
                 raise RuntimeError("Estado do bot ausente no MySQL.")
             return decode_state(row[0])
 
-    async def update(self, mutate: Callable[[State], T], *, backup: str | None = None) -> T:
+    async def update(
+        self, mutate: Callable[[State], T], *, backup: str | None = None,
+        attachments: dict[str, bytes] | None = None,
+    ) -> T:
         async with self._mutex:
             await self._connection.start_transaction()
             try:
@@ -132,6 +135,8 @@ class MySQLStorage:
                     source = row[0]
                     state = decode_state(source)
                     value = mutate(state)
+                    for key, content in (attachments or {}).items():
+                        await cursor.execute("INSERT INTO gbrp_anexos (id, payload) VALUES (%s, %s)", (key, content))
                     if backup:
                         await cursor.execute(
                             "INSERT INTO gbrp_backups (motivo, payload) VALUES (%s, %s)",
