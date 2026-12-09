@@ -53,6 +53,18 @@ def registered_command_keys(commands):
     return keys
 
 
+class GBRPCommandTree(discord.app_commands.CommandTree):
+    async def on_error(self, interaction, error):
+        if isinstance(error, discord.app_commands.CommandNotFound) and interaction.guild_id == GUILD_ID:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Este comando ainda não está disponível na versão Python do bot.",
+                    ephemeral=True,
+                )
+            return
+        await super().on_error(interaction, error)
+
+
 class GBRPBot(commands.Bot):
     def __init__(self, store: MySQLStorage):
         intents = discord.Intents.default()
@@ -60,20 +72,28 @@ class GBRPBot(commands.Bot):
         intents.message_content = True
         super().__init__(
             command_prefix=commands.when_mentioned, intents=intents,
-            help_command=None, allowed_mentions=discord.AllowedMentions.none(),
+            help_command=None, allowed_mentions=discord.AllowedMentions.none(), tree_cls=GBRPCommandTree,
         )
         self.store = store
 
     async def setup_hook(self):
         active = registered_command_keys(await self.tree.fetch_commands(guild=GUILD))
         missing = active - python_command_keys()
+        protected_groups = {path[0] for path in missing}
         if missing:
             names = ", ".join("/" + " ".join(command) for command in sorted(missing))
-            raise RuntimeError(f"Esta versão ainda não cobre os comandos ativos: {names}. Sincronização cancelada.")
+            log.warning("Comandos ainda sem implementação Python, preservados no Discord: %s.", names)
         for cog in COGS:
             await self.add_cog(cog(self, self.store), guild=GUILD)
-        synced = await self.tree.sync(guild=GUILD)
-        log.info("%d comandos registrados na guilda GBRP.", len(synced))
+
+        synced = 0
+        for command in self.tree.get_commands(guild=GUILD, type=discord.AppCommandType.chat_input):
+            if command.name in protected_groups:
+                continue
+            # Individual upserts preserve other commands and subcommands of mixed groups.
+            await self.http.upsert_guild_command(self.application_id, GUILD.id, command.to_dict(self.tree))
+            synced += 1
+        log.info("%d comandos Python sincronizados. Grupos legados preservados.", synced)
 
     async def on_ready(self):
         log.info("Bot conectado como %s.", self.user)
