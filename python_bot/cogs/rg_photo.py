@@ -5,9 +5,11 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+from PIL import Image
 
 from ..config import GUILD_ID, RG_DEADLINE, RG_REVIEW_CHANNEL, RG_REVIEW_ROLE
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
@@ -22,6 +24,9 @@ DEADLINE_TEXT = "20/12/2026 às 17h (horário de Brasília)"
 SENT_TEXT = f"Foto enviada. A aprovação precisa ocorrer até {DEADLINE_TEXT}."
 MAX_BYTES = 8 * 1024 * 1024
 UPLOAD_TTL_MS = 10 * 60 * 1000
+# Keep image decoding within the bot's 256 MB Discloud allocation.
+MAX_PHOTO_PIXELS = 24_000_000
+PHOTO_FORMATS = ("PNG", "JPEG", "GIF", "WEBP")
 
 
 @dataclass
@@ -75,6 +80,17 @@ def image_ext(data: bytes) -> str:
     if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         return ".webp"
     raise CampaignError("Envie uma imagem PNG, JPG, GIF ou WEBP.")
+
+
+def validate_photo(content):
+    with Image.open(io.BytesIO(content), formats=PHOTO_FORMATS) as image:
+        if image.width * image.height > MAX_PHOTO_PIXELS:
+            raise CampaignError("A imagem tem resolução muito alta. Reduza para até 24 megapixels.")
+        image.verify()
+    # Some decoders only detect a truncated pixel stream when loading the image.
+    with Image.open(io.BytesIO(content), formats=PHOTO_FORMATS) as image:
+        image.load()
+
 
 
 def rg_card(record, key, title, **options):
@@ -146,6 +162,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
         self.store = store
         self._lock = asyncio.Lock()
         self._attempts = {}
+        self._photo_decode = asyncio.Lock()
         self._uploads: dict[int, PhotoUpload] = {}
 
     async def cog_load(self):
@@ -230,19 +247,41 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                 self._uploads.pop(interaction.user.id, None)
                 await self.respond(interaction, SENT_TEXT)
         except CampaignError as error:
+            log.warning("[RG FOTO] Envio pelo comando recusado | usuário=%s | motivo=%s", interaction.user.id, error)
             await self.respond(interaction, str(error))
 
-    @staticmethod
-    async def read_photo(item):
-        if not 0 < item.size <= MAX_BYTES:
+    async def read_photo(self, item):
+        if item.size > MAX_BYTES:
             raise CampaignError("A foto deve ter até 8 MB.")
-        try:
-            content = await item.read()
-        except discord.HTTPException as error:
-            raise CampaignError("Não foi possível baixar a foto. Envie o arquivo novamente.") from error
-        if len(content) != item.size:
-            raise CampaignError("O anexo chegou incompleto. Envie o arquivo novamente.")
-        return content
+        attachment_id = getattr(item, "id", None)
+        sources = [False]
+        if getattr(item, "proxy_url", None) and item.proxy_url != item.url:
+            sources.append(True)
+        failure = "Não foi possível baixar a foto. Anexe o arquivo novamente."
+        for cached in sources:
+            try:
+                content = await item.read(use_cached=cached)
+            except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as error:
+                log.warning("[RG FOTO] Falha no download | anexo=%s | cache=%s | erro=%s | HTTP=%s",
+                            attachment_id, cached, type(error).__name__, getattr(error, "status", None))
+                continue
+            if len(content) > MAX_BYTES:
+                raise CampaignError("O arquivo recebido excede 8 MB. Reduza a foto e envie novamente.")
+            try:
+                image_ext(content)
+                async with self._photo_decode:
+                    await asyncio.to_thread(validate_photo, content)
+            except (OSError, SyntaxError, ValueError, Image.DecompressionBombError, CampaignError) as error:
+                failure = (str(error) if isinstance(error, CampaignError) and content else
+                           "A imagem não abriu ou está danificada. Salve-a como PNG ou JPG e anexe novamente.")
+                log.warning("[RG FOTO] Imagem rejeitada | anexo=%s | cache=%s | esperado=%s | recebido=%s | erro=%s",
+                            attachment_id, cached, item.size, len(content), type(error).__name__)
+                continue
+            if len(content) != item.size:
+                log.info("[RG FOTO] Imagem válida com tamanho diferente | anexo=%s | esperado=%s | recebido=%s",
+                         attachment_id, item.size, len(content))
+            return content
+        raise CampaignError(failure)
 
     async def open_upload(self, interaction, key, number):
         _, slot = owner_and_slot(key)
@@ -250,22 +289,28 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
         try:
             prompt = await user.send(
                 f"📷 **Atualização de foto do RG • Personagem {slot}**\n"
-                "Use **Responder** nesta mensagem e anexe uma foto PNG, JPG, GIF ou WEBP de até 8 MB. "
-                "Você tem 10 minutos para enviar.",
+                "Envie **uma foto anexada aqui na DM**, sem texto, em até 10 minutos. "
+                "Aceito PNG, JPG, GIF ou WEBP de até 8 MB.\n"
+                "Se estiver usando a DM para enviar provas de punição, use **Responder** nesta mensagem.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException as error:
+            log.warning("[RG FOTO] DM indisponível | usuário=%s | HTTP=%s", user.id, error.status)
             raise CampaignError("Não consegui abrir sua DM. Habilite mensagens diretas do servidor e tente novamente.") from error
         self._uploads[user.id] = PhotoUpload(key, number, prompt.channel.id, prompt.id, timestamp() + UPLOAD_TTL_MS)
-        await self.respond(interaction, "Abra a DM do bot e responda à mensagem que enviei com a foto anexada.")
+        await self.respond(interaction, "Abra a DM do bot e envie uma foto anexada em até 10 minutos.")
 
     def captures_upload(self, message):
         upload = self._uploads.get(message.author.id)
         reference = getattr(message, "reference", None)
-        return bool(
-            message.guild is None and not message.author.bot and upload and message.channel.id == upload.channel_id
-            and reference and reference.message_id == upload.prompt_id
-        )
+        if message.guild is not None or message.author.bot or not upload or message.channel.id != upload.channel_id:
+            return False
+        if reference:
+            return reference.message_id == upload.prompt_id
+        if not message.attachments or message.content.strip() or upload.expires <= timestamp():
+            return False
+        discipline = self.bot.get_cog("Discipline")
+        return not (discipline and discipline.evidence.captures(message))
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -277,12 +322,13 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             return
         if upload.expires <= timestamp():
             self._uploads.pop(owner, None)
+            log.info("[RG FOTO] Envio pela DM expirado | usuário=%s", owner)
             return await message.channel.send("O envio expirou. Abra /atualizar rg novamente no servidor.")
         upload.busy = True
         try:
             self.require_open()
             if len(message.attachments) != 1:
-                raise CampaignError("Responda à mensagem de atualização com exatamente uma foto anexada.")
+                raise CampaignError("Envie uma única foto por mensagem.")
             guild = self.bot.get_guild(GUILD_ID)
             if guild is None:
                 raise CampaignError("O servidor está indisponível. Tente novamente em instantes.")
@@ -295,6 +341,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                 raise CampaignError("Este envio expirou ou foi substituído. Use a mensagem mais recente do bot.")
             await self.submit(guild, upload.key, content, upload.number)
         except CampaignError as error:
+            log.warning("[RG FOTO] Envio pela DM recusado | usuário=%s | motivo=%s", owner, error)
             await message.channel.send(str(error))
         except Exception:
             log.exception("Falha no envio de foto de RG pela DM.")
@@ -348,6 +395,10 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                     with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await message.delete()
                 raise
+
+            owner, slot = owner_and_slot(key)
+            log.info("[RG FOTO] Pedido enviado para revisão | usuário=%s | personagem=%s | pedido=%s",
+                     owner, slot, request_id)
 
     async def remove_attachment(self, key):
         if key:
