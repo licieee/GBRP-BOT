@@ -17,6 +17,9 @@ class RGViewsTests(unittest.IsolatedAsyncioTestCase):
         card.legacy_controls(ReviewRG(SimpleNamespace()))
         components = card.to_components()[0]["components"]
         self.assertTrue(card.has_components_v2())
+        self.assertIn("[IDENTIDADE CIVIL]", components[0]["content"])
+        self.assertIn("RP-1", components[0]["content"])
+        self.assertIn("Nº do RG", components[2]["content"])
         media = next(part for part in components if part["type"] == 12)
         self.assertEqual(media["items"][0]["media"]["url"], "attachment://foto.png")
         buttons = next(part for part in components if part["type"] == 1)["components"]

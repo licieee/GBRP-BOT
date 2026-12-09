@@ -20,10 +20,10 @@ def detail(value):
 
 
 class RGCard(discord.ui.LayoutView):
-    def __init__(self, title, *, colour=0x2CC8B2, timeout=None):
+    def __init__(self, title, *, colour=0x2CC8B2, timeout=None, heading=None):
         super().__init__(timeout=timeout)
         self.container = discord.ui.Container(
-            discord.ui.TextDisplay(f"# {title}\n-# Identidade civil • {COMMUNITY}"),
+            discord.ui.TextDisplay(heading or f"# {title}\n-# Identidade civil • {COMMUNITY}"),
             accent_colour=colour,
         )
         self.add_item(self.container)
@@ -59,13 +59,18 @@ class RGCard(discord.ui.LayoutView):
 
 def identity_card(record, owner, slot, title, *, image=None, decision=None, jump_url=None):
     colour = {"Aprovado": ACCENTS["success"], "Negado": ACCENTS["danger"]}.get(decision[0] if decision else None, 0x2CC8B2)
-    card = RGCard(title, colour=colour)
-    number = detail(record.get("numero"))
-    card.body(f"## {detail(record.get('nome'))}\n👤 <@{owner}> • Personagem **{slot}**\n"
-              f"🪪 **RG** `{number}` • **CPF RP** {detail(record.get('cpf'))}")
-    card.body(f"📅 **Nascimento** {detail(record.get('nascimento'))} • 🩸 **Tipo sanguíneo** {detail(record.get('sangue'))}\n"
-              f"**Gênero** {detail(record.get('genero'))} • **Nacionalidade** {detail(record.get('nacionalidade'))}\n"
-              f"**Estado civil** {detail(record.get('estado_civil'))}")
+    number = "".join(c for c in str(record.get("numero") or "—") if c.isprintable() and c != "`")[:40]
+    heading = (f"### {title}\n"
+               f"```ansi\n\x1b[1;36m[IDENTIDADE CIVIL]\x1b[0m  •  {number}\n{COMMUNITY}\n```")
+    card = RGCard(title, colour=colour, heading=heading)
+    card.body(
+        f"## {detail(record.get('nome'))}\n"
+        f"👤 <@{owner}> • Personagem **{slot}**\n\n"
+        f"🪪 **Nº do RG** `{number}` • 🔢 **CPF RP** {detail(record.get('cpf'))}\n"
+        f"📅 **Nascimento** {detail(record.get('nascimento'))} • 🩸 **Tipo sanguíneo** {detail(record.get('sangue'))}\n"
+        f"**Gênero** {detail(record.get('genero'))} • **Nacionalidade** {detail(record.get('nacionalidade'))}\n"
+        f"**Estado civil** {detail(record.get('estado_civil'))}"
+    )
     card.image(image)
     if decision:
         label, staff, reason = decision
