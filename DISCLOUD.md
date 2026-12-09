@@ -7,10 +7,31 @@ banco, documentos, disciplina e tickets. As opções são sincronizadas
 sem apagar grupos do Discord que tenham rotas externas desconhecidas.
 
 Os cartões usam cabeçalho do GBRP, cor por área e campos de protocolo,
-situação, responsáveis e provas onde se aplicam. Funções avançadas da
-V46.1, como BVG e investimentos, operações empresariais e de facção,
-e alguns controles de tickets, ainda não têm paridade completa. Os
-registros históricos continuam no MySQL.
+situação, responsáveis e provas onde se aplicam. Os painéis financeiros
+usam Components V2, com extratos anexados e avisos privados.
+
+## Economia RP
+
+- `/banco consultar` abre a conta do personagem, incluindo PIX, multas, rankings,
+  aplicações, BVG, criptomoedas e folha. A administração publica ou atualiza
+  o painel de abertura por `/painel banco staff`.
+- `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
+  membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
+  separados, vinculados a eventos RP, com processamento no MySQL.
+- `/judicial processos` controla autorizações. `/policial financeiro` exige
+  autorização vigente, com corporação, conta e período delimitados.
+- `/cassino` oferece partidas gratuitas com pontos separados do patrimônio.
+  O painel administrativo controla a disponibilidade do cassino e dos jogos.
+- A atualização é automática sobre o estado ativo do MySQL e salva um backup
+  antes de vincular registros legados às contas atuais. Os ciclos financeiros
+  usam horário de Brasília. As cotações operam independentemente de SSU.
+
+O painel administrativo permite configurar os canais de abertura, bolsa,
+auditoria e inteligência. Mantenha auditoria e inteligência restritos aos
+cargos autorizados. Confirme as permissões de visualização e publicação
+do bot nesses canais e as permissões do comando `/painel` nas integrações
+do servidor. Use `.env.example` como referência para as variáveis da
+Discloud.
 
 O console da Discloud mostra o estado da conexão MySQL, horário de
 Brasília, nível, o carregamento dos cogs e o resumo da conexão ao Discord.

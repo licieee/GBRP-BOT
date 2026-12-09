@@ -1,0 +1,370 @@
+"""Personal accounts and investment navigation."""
+
+from .bank_markets import (
+    DAY, PRODUCTS, SCALE, apply_fixed, asset_inventory, cancel_order, coin_total, fixed_value,
+    integer, markets, portfolio, qty_text, quantity, redeem_fixed, redemption_value, trade_coin, trade_shares,
+)
+from .bank_operations import pay_fine, personal_account, salary_cycle, salary_offer
+from .bank_ui import PRIMARY, SUCCESS, navigation, paginate, present, text_value
+from .economy import bank_history, cents, economy, fines_for, funds, locked, available, statement_file
+from .rg import CharacterError, mention_character
+from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
+from ..presentation import display_time
+
+
+class PersonalBank:
+    async def characters(self, interaction, *, edit=False):
+        state = await self.store.read()
+        e = economy(state)
+        entries = []
+        for slot in (1, 2):
+            key = slot_key(interaction.user.id, slot)
+            rg = state["rgs"].get(key)
+            if not eligible(rg):
+                continue
+            a = e["contas"].get(key)
+            entries.append((key, a, text_value(rg.get("nome_completo") or rg.get("nome") or "Cidadão"), slot))
+        if len(entries) == 1 and entries[0][1] and not edit:
+            key, a, _, _ = entries[0]
+            return await self.personal(interaction, key, str(a["numero"]))
+        body = "\n".join(f"**Personagem {slot} • {name}**\n" +
+                         (f"Conta `{a['numero']}`" if a else "Disponível para abrir conta")
+                         for _, a, name, slot in entries)
+        card = self.card(interaction, "Banrisul RP", "🏦 Escolha o personagem",
+                         body or "Você precisa de um RG aprovado para abrir uma conta.")
+        for key, a, _, slot in entries:
+            if a:
+                async def access(i, key=key, number=str(a["numero"])):
+                    await self.personal(i, key, number)
+                card.button(f"Acessar personagem {slot}", access, emoji="💳", style=PRIMARY)
+            else:
+                async def opening(i, key=key, number=state["rgs"][key]["numero"]):
+                    from .economy import open_account
+
+                    await i.response.defer(thinking=True, ephemeral=True)
+                    account = await self.store.update(lambda d: open_account(d, key, number))
+                    await self.personal(i, key, str(account["numero"]))
+                card.button(f"Abrir conta {slot}", opening, emoji="➕", style=SUCCESS)
+        await present(interaction, card, edit=edit)
+
+    async def personal_state(self, interaction, key, number):
+        if interaction.user.id != owner_and_slot(key)[0]:
+            raise CharacterError("Conta de outro titular.")
+        state = await self.store.read()
+        return state, economy(state), personal_account(state, key, number)
+
+    async def personal(self, i, key, number):
+        state, e, a = await self.personal_state(i, key, number)
+        pos = portfolio(e, key, timestamp())
+        fines = fines_for(state, key, a["rg"])
+        status = "🔴 Bloqueada judicialmente" if locked(a) else "🟢 Ativa"
+        blocked = max(0, a["saldo"] - a.get("reservado", 0)) if locked(a) else a.get("bloqueado", 0)
+        pending = sum(r.get("valor_centavos") or 0 for r in fines)
+        card = self.card(i, "Banrisul RP", "🏦 Conta digital", (
+            f"-# Personagem {owner_and_slot(key)[1]} • Painel privado\n"
+            f"**{text_value(a['nome'])}** • {mention_character(key)}\n"
+            f"RG `{a['rg']}` • Agência `{a.get('agencia', '0001')}` • Conta `{number}`\n"
+            f"**Chave PIX** `{a['pix']}`\n\n"
+            f"## 💳 Saldo disponível\n`{funds(available(a))}`\n"
+            f"Bloqueado `{funds(blocked)}` • Reservado `{funds(a.get('reservado', 0))}`\n"
+            f"-# {status}\n\n"
+            f"## 📈 Bolsa de Gramado\nAções `{funds(pos['stocks'])}` • Não realizado `{funds(pos['unrealized'])}`\n"
+            f"Resultado total `{funds(pos['result'])}`{' • histórico parcial' if pos['partial'] else ''}\n\n"
+            f"## 🪙 Outros investimentos\nAplicações `{funds(pos['savings'])}` • Criptomoedas `{funds(pos['crypto'])}`\n\n"
+            f"## 🚨 Multas pendentes\n{len(fines)} registro(s) • `{funds(pending)}`"
+        ), colour=0xB43138 if locked(a) else None, protocol=number)
+
+        async def home(j, page=0):
+            await self.personal(j, key, number)
+
+        for label, emoji, action, disable in (
+            ("Transferir PIX", "💸", lambda j: self.pix_targets(j, key, number), locked(a)),
+            ("Meu extrato", "📜", lambda j: self.personal_history(j, key, number), False),
+            ("Investimentos", "📈", lambda j: self.investments(j, key, number), False),
+            ("Central de multas", "🚨", lambda j: self.fines(j, key, number), False),
+            ("Salários", "💵", lambda j: self.salary(j, key, number), False),
+            ("Ranking financeiro", "🏆", lambda j: self.ranking(j, key, number), False),
+            ("Trocar personagem", "🪪", lambda j: self.characters(j, edit=True), False),
+        ):
+            card.button(label, action, emoji=emoji, disabled=disable)
+        navigation(card, home)
+        await present(i, card, edit=True)
+
+    async def personal_history(self, i, key, number, investments=False):
+        _, e, _ = await self.personal_state(i, key, number)
+        rows = [r for r in bank_history(e, key) if not r.get("empresa") and r.get("moeda") != "suja"
+                and r["tipo"] != "assalto"]
+        if investments:
+            rows = [r for r in rows if r["tipo"].startswith(("aplicacao", "cripto", "salario")) or
+                    r["tipo"] in {"compra_bvg", "venda_bvg", "dividendo"}]
+        card = self.card(i, "Banrisul RP", "📜 Extrato pessoal", f"{len(rows)} lançamentos • Datas no horário de Brasília",
+                         protocol=number)
+        back = self.investments if investments else self.personal
+        card.button("Voltar", lambda j: back(j, key, number), emoji="↩️")
+        await present(i, card, file=statement_file(rows, f"extrato-{number}.txt"), edit=True)
+
+    async def fines(self, i, key, number, page=0):
+        state, _, a = await self.personal_state(i, key, number)
+        rows, page, last = paginate(fines_for(state, key, a["rg"]), page, 10)
+        lines = [f"`{row['id']}` • `{funds(row.get('valor_centavos') or 0)}` • "
+                 f"{text_value(row.get('motivo') or row.get('descricao') or 'Multa policial')}" for row in rows]
+        card = self.card(i, "Banrisul RP", "🚨 Central de multas",
+                         ("\n".join(lines) or "Nenhuma multa pendente.") + f"\n-# Página {page+1}/{last+1}")
+
+        async def choose(j, code):
+            row = next(r for r in rows if str(r["id"]) == code)
+            amount = row["valor_centavos"]
+            await self.confirm(j, "Banrisul RP", "Pagar multa",
+                               f"Multa `{code}` • Valor `{funds(amount)}`",
+                               lambda actor, state: pay_fine(state, key, number, code, amount),
+                               back=lambda actor: self.fines(actor, key, number, page))
+
+        options = [(r["id"], str(r["id"]), funds(r["valor_centavos"])) for r in rows
+                   if isinstance(r.get("valor_centavos"), int) and r["valor_centavos"] > 0]
+        if options and not locked(a):
+            card.select(options, choose, placeholder="Selecione a multa para pagar")
+        navigation(card, lambda j, p: self.fines(j, key, number, p), lambda j: self.personal(j, key, number), page, last)
+        await present(i, card, edit=True)
+
+    async def ranking(self, i, key, number, wealth=False):
+        _, e, _ = await self.personal_state(i, key, number)
+        scores = []
+        histories = {}
+        if wealth:
+            for row in e["movimentos"]:
+                histories.setdefault(str(row["uid"]), []).append(row)
+        now = timestamp()
+        for k, a in e["contas"].items():
+            value = available(a)
+            if wealth:
+                cutoff = e.get("v38HistoryCutoff", {}).get(k) or 0
+                history = [r for r in histories.get(k, []) if (r.get("em") or 0) >= cutoff
+                           and (not r.get("conta") or str(r["conta"]) == str(a["numero"]))]
+                p = portfolio(e, k, now, history)
+                value = a["saldo"] + p["stocks"] + p["savings"] + p["crypto"]
+            scores.append((value, k, a))
+        scores.sort(key=lambda row: (-row[0], row[1]))
+        lines = [f"**{n:02}. {text_value(a['nome'])}** • {mention_character(k)} • `{funds(value)}`"
+                 for n, (value, k, a) in enumerate(scores[:10], 1)]
+        own = next((f"Sua posição: **#{n}** • `{funds(v)}`" for n, (v, k, _) in enumerate(scores, 1) if k == key), "")
+        card = self.card(i, "Banrisul RP", f"🏆 Ranking de {'patrimônio' if wealth else 'saldo disponível'}",
+                         "\n".join([*lines, "", own]))
+        card.button("Ranking de saldo", lambda j: self.ranking(j, key, number), disabled=not wealth)
+        card.button("Ranking de patrimônio", lambda j: self.ranking(j, key, number, True), disabled=wealth)
+        navigation(card, lambda j, _: self.ranking(j, key, number, wealth), lambda j: self.personal(j, key, number))
+        await present(i, card, edit=True)
+
+    async def salary(self, i, key, number):
+        _, e, _ = await self.personal_state(i, key, number)
+        config = markets(e)["salarios"]
+        main = owner_and_slot(key)[1] == 1
+        role, pay = salary_offer(config, {str(r.id) for r in i.user.roles}) if main else (None, 0)
+        last = config["registros"].get(key)
+        next_run = salary_cycle(config, timestamp()) + 7 * DAY
+        body = (f"Cargo remunerado: {f'<@&{role}>' if role else '—'}\nSalário previsto: `{funds(pay)}`\n"
+                f"Folha {'ativa • próximo ciclo ' + display_time(next_run) if config['ativo'] else 'desativada'}\n"
+                f"Último pagamento: {display_time(last['em']) if last else '—'}") if main else (
+                    "A folha é vinculada à conta do primeiro personagem.")
+        card = self.card(i, "Banrisul RP", "💵 Folha semanal", body)
+        navigation(card, lambda j, _: self.salary(j, key, number), lambda j: self.personal(j, key, number))
+        await present(i, card, edit=True)
+
+    async def investments(self, i, key, number):
+        _, e, a = await self.personal_state(i, key, number)
+        p = portfolio(e, key, timestamp())
+        card = self.card(i, "Banrisul RP", "📊 Central de investimentos", (
+            f"Disponível `{funds(available(a))}` • Total investido `{funds(p['stocks']+p['savings']+p['crypto'])}`\n\n"
+            f"**Aplicações** `{funds(p['savings'])}`\n"
+            f"**BVG** `{funds(p['stocks'])}` • Resultado `{funds(p['result'])}`{' (parcial)' if p['partial'] else ''}\n"
+            f"**Criptomoedas** `{funds(p['crypto'])}` • Resultado não realizado "
+            f"`{funds(sum(x['value']-x['cost'] for x in p['coins'].values()))}`"
+        ))
+        card.button("Aplicações", lambda j: self.fixed(j, key, number), emoji="🏦", style=PRIMARY)
+        card.button("Bolsa de Valores", lambda j: self.stock(j, key, number), emoji="📈", style=PRIMARY)
+        card.button("Criptomoedas", lambda j: self.crypto(j, key, number), emoji="🪙", style=PRIMARY)
+        card.button("Histórico", lambda j: self.personal_history(j, key, number, True), emoji="📜")
+        navigation(card, lambda j, _: self.investments(j, key, number), lambda j: self.personal(j, key, number))
+        await present(i, card, edit=True)
+
+    async def fixed(self, i, key, number, page=0):
+        _, e, a = await self.personal_state(i, key, number)
+        z = markets(e)
+        now = timestamp()
+        rows, page, last = paginate(portfolio(e, key, now)["fixed"], page, 8)
+        catalog = " • ".join(f"{label} `{z['taxas'][k]/100:.2f}%`" for k, (label, _) in PRODUCTS.items())
+        lines = "\n".join(f"`{r['id']}` • **{PRODUCTS.get(r['produto'], (r['produto'],))[0]}**\n"
+                          f"Aplicado `{funds(r['valor'])}` • Atualizado `{funds(fixed_value(r, now))}` • "
+                          f"{display_time(r['em'] + r['dias']*DAY) if r['dias'] else 'Liquidez diária'}" for r in rows)
+        card = self.card(i, "Banrisul RP", "🏦 Aplicações bancárias", (
+            f"## Taxas diárias\n{catalog}\n-# Juros compostos. Resgate antecipado de prazo fixo devolve o principal.\n\n"
+            f"## Suas aplicações\n{lines or 'Nenhuma aplicação ativa.'}\n-# Página {page+1}/{last+1}"
+        ))
+
+        async def apply(j, fields):
+            product = fields["produto"].upper()
+            days, amount = integer(fields["prazo"], 0, 90), cents(fields["valor"])
+            if product not in PRODUCTS:
+                raise CharacterError("Use POUP, CDB, LCI, LCA ou TES.")
+            bps = z["taxas"][product]
+            await self.confirm(j, "Banrisul RP", "Confirmar aplicação",
+                               f"**{PRODUCTS[product][0]}** • `{funds(amount)}`\nPrazo {days or 'diário'} • `{bps/100:.2f}%` ao dia",
+                               lambda _, data: apply_fixed(economy(data), key, number, product, days, amount, bps, timestamp()),
+                               back=lambda actor: self.fixed(actor, key, number), personal=(key, number))
+
+        async def redeem(j, code):
+            row = next(x for x in rows if x["id"] == code)
+            amount = redemption_value(row, timestamp())
+            await self.confirm(j, "Banrisul RP", "Confirmar resgate", f"`{code}` • `{funds(amount)}`",
+                               lambda _, data: redeem_fixed(economy(data), key, number, code, timestamp(), amount),
+                               back=lambda actor: self.fixed(actor, key, number, page), personal=(key, number))
+
+        card.button("Nova aplicação", self.form("Nova aplicação", (
+            ("produto", "Produto (POUP, CDB, LCI, LCA ou TES)", 4, 3),
+            ("prazo", "Prazo (0, 7, 15, 30, 60 ou 90 dias)", 2, 1), ("valor", "Valor em R$", 25, 1),
+        ), apply), emoji="➕", style=SUCCESS, disabled=locked(a))
+        if rows and not locked(a):
+            card.select([(r["id"], r["id"], funds(redemption_value(r, now))) for r in rows], redeem, placeholder="Resgatar aplicação")
+        navigation(card, lambda j, p: self.fixed(j, key, number, p), lambda j: self.investments(j, key, number), page, last)
+        await present(i, card, edit=True)
+
+    async def stock(self, i, key, number, page=0, mode="market"):
+        _, e, a = await self.personal_state(i, key, number)
+        assets = sorted(e["ativos"].items())
+        p = portfolio(e, key, timestamp())
+        back = lambda j: self.stock(j, key, number)
+        if mode == "wallet":
+            rows, page, last = paginate(list(p["shares"].items()), page, 10)
+            lines = []
+            for ticker, row in rows:
+                price = funds(e["ativos"][ticker]["preco"])
+                cost = "histórico parcial" if row["partial"] else f"Custo `{funds(row['cost'])}` • Resultado `{funds(row['value']-row['cost'])}`"
+                lines.append(f"**{ticker}** • {row['q']} ações • `{price}` por ação\nValor `{funds(row['value'])}` • {cost}")
+            summary = f"Realizado `{funds(p['realized'])}` • Dividendos `{funds(p['dividends'])}` • Total `{funds(p['result'])}`"
+            card = self.card(i, "BVG", "💼 Carteira de ações", "\n".join(lines or ["Carteira vazia."]) + f"\n\n{summary}")
+        elif mode == "orders":
+            all_orders = [(code, r) for code, r in e["ordens"].items()
+                          if str(r.get("uid")) == key and str(r.get("conta", number)) == number and r["status"] == "aberta"]
+            rows, page, last = paginate(all_orders, page)
+            lines = [f"`{code}` • {r['ticker']} • {r['lado']} • {r['resto']} × `{funds(r['preco'])}`" for code, r in rows]
+            card = self.card(i, "BVG", "📑 Ordens antigas", "\n".join(lines) or "Nenhuma ordem antiga em aberto.")
+
+            async def cancel(j, code):
+                await self.confirm(j, "BVG", "Cancelar ordem", f"Ordem `{code}` • As reservas vinculadas serão liberadas.",
+                                   lambda _, state: cancel_order(economy(state), key, number, code),
+                                   back=lambda actor: self.stock(actor, key, number, page, mode), destructive=True)
+            if rows:
+                card.select([(code, code, r["ticker"]) for code, r in rows], cancel, placeholder="Cancelar ordem antiga")
+        elif mode == "help":
+            last = page = 0
+            card = self.card(i, "BVG", "📘 Como negociar", (
+                "As compras e vendas são imediatas e exigem confirmação. O estoque e o caixa limitam as "
+                "negociações. As cotações RP oscilam a cada cinco minutos. Consulte sua carteira, dividendos e ordens antigas."
+            ))
+        else:
+            if mode == "buy":
+                assets = [(t, r) for t, r in assets if not r.get("suspenso") and asset_inventory(r) > 0]
+            if mode == "sell":
+                assets = [(t, r) for t, r in assets if not r.get("suspenso") and r.get("holders", {}).get(key, 0) > 0]
+            rows, page, last = paginate(assets, page, 10)
+            lines = [f"**{ticker}** • {text_value(row['nome'], 50)} • `{funds(row['preco'])}`\n"
+                     f"-# {f'Estoque {asset_inventory(row)} • Posição {row.get('holders', {}).get(key, 0)}' if not row.get('suspenso') else 'Suspenso'}"
+                     for ticker, row in rows]
+            title = {"buy": "🛒 Comprar ações", "sell": "💰 Vender ações"}.get(mode, "📈 Bolsa de Valores de Gramado")
+            card = self.card(i, "BVG", title, ("\n".join(lines) or "Nenhum ativo disponível.") + f"\n-# Página {page+1}/{last+1}")
+            if mode == "market":
+                for label, screen, emoji in (("Comprar ações", "buy", "🛒"), ("Vender ações", "sell", "💰"),
+                                               ("Minha carteira", "wallet", "💼"), ("Instruções", "help", "📘"),
+                                               ("Ordens antigas", "orders", "📑")):
+                    card.button(label, lambda j, s=screen: self.stock(j, key, number, mode=s), emoji=emoji,
+                                disabled=screen in {"buy", "sell"} and locked(a))
+                back = lambda j: self.investments(j, key, number)
+            elif rows and not locked(a):
+                async def choose(j, ticker):
+                    asset = dict(rows)[ticker]
+
+                    async def prepare(actor, fields):
+                        units = integer(fields["quantidade"], 1, 10_000_000)
+                        quote = asset["preco"]
+                        await self.confirm(actor, "BVG", title,
+                                           f"**{ticker}** • {units} ações × `{funds(quote)}`\n"
+                                           f"Total `{funds(quote*units)}` • Estoque atual {asset_inventory(asset)}",
+                                           lambda _, state: trade_shares(economy(state), key, number, ticker, mode == "buy", units, quote),
+                                           back=back, personal=(key, number))
+                    await self.form(title[2:], (("quantidade", "Quantidade de ações", 8, 1),), prepare)(j)
+                card.select([(t, t, funds(r["preco"])) for t, r in rows], choose)
+        navigation(card, lambda j, p: self.stock(j, key, number, p, mode), back, page, last)
+        await present(i, card, edit=True)
+
+    async def crypto(self, i, key, number, page=0, mode="market"):
+        _, e, a = await self.personal_state(i, key, number)
+        z = markets(e)
+        bag = portfolio(e, key, timestamp())["coins"]
+        coins = sorted(z["coins"].items())
+        if mode == "wallet":
+            coins = [(t, r) for t, r in coins if t in bag]
+        if mode in {"compra", "venda", "transferencia"}:
+            coins = [(t, r) for t, r in coins if not r.get("suspenso") and (mode == "compra" or t in bag)]
+        rows, page, last = paginate(coins, page, 8)
+        lines = []
+        for t, c in rows:
+            row = f"**{t}** • {text_value(c['nome'], 50)} • `{funds(c['preco'])}`"
+            if mode == "wallet":
+                p = bag[t]
+                row += (f"\n{qty_text(p['q'])} unidades • Valor `{funds(p['value'])}`\n"
+                        f"Custo `{funds(p['cost'])}` • Resultado `{funds(p['value']-p['cost'])}`")
+            elif c.get("suspenso"):
+                row += " • Suspensa"
+            lines.append(row)
+        title = {"wallet": "💼 Carteira digital", "compra": "Comprar cripto", "venda": "Vender cripto",
+                 "transferencia": "Transferir cripto", "chart": "📉 Evolução de preços"}.get(mode, "🪙 Criptomoedas RP")
+        card = self.card(i, "Banrisul RP", title, (
+            ("\n".join(lines) or "Nenhuma moeda nesta página.") +
+            f"\n\n-# Carteira CRIPTO-{number} • Taxa {z['fee']/100:.2f}% • Página {page+1}/{last+1}"
+        ))
+        back = lambda j: self.crypto(j, key, number)
+        if mode == "market":
+            for label, screen, icon in (("Carteira", "wallet", "💼"), ("Comprar", "compra", "🛒"),
+                                         ("Vender", "venda", "💰"), ("Transferir", "transferencia", "💸"),
+                                         ("Evolução de preços", "chart", "📉")):
+                card.button(label, lambda j, s=screen: self.crypto(j, key, number, mode=s), emoji=icon,
+                            disabled=locked(a) and screen in {"compra", "venda", "transferencia"})
+            card.button("Histórico", lambda j: self.personal_history(j, key, number, True), emoji="📜")
+            back = lambda j: self.investments(j, key, number)
+        elif mode != "wallet" and rows:
+            async def choose(j, ticker):
+                coin = dict(rows)[ticker]
+                if mode == "chart":
+                    history = [f"{display_time(r['em'])} • `{funds(r['preco'])}`" for r in reversed(coin.get("historico", [])[-15:])]
+                    detail = self.card(j, "Banrisul RP", f"📉 Histórico • {ticker}", "\n".join(history) or "Aguardando cotação.")
+                    detail.button("Voltar", lambda ij: self.crypto(ij, key, number, page, mode), emoji="↩️")
+                    return await present(j, detail, edit=True)
+
+                async def prepare(actor, fields):
+                    units = quantity(fields["quantidade"])
+                    quote, bps = coin["preco"], z["fee"]
+                    target = None
+                    if mode == "transferencia":
+                        _, current, __ = await self.personal_state(actor, key, number)
+                        requested = fields["destino"].upper().removeprefix("CRIPTO-")
+                        matches = [(k, str(row["numero"]), row["nome"]) for k, row in current["contas"].items()
+                                   if str(row["numero"]).upper() == requested]
+                        if len(matches) != 1:
+                            raise CharacterError("Carteira de destino não encontrada.")
+                        dest, target_number, name = matches[0]
+                        target = dest, target_number
+                        fee = ((quote * units // SCALE) * bps + 9999) // 10_000
+                        cost = f"Destino **{text_value(name)}** • Taxa debitada `{funds(fee)}`"
+                    else:
+                        total, fee = coin_total(quote, units, bps, mode == "compra")
+                        cost = f"Valor final `{funds(total)}` • Taxa `{funds(fee)}`"
+                    await self.confirm(actor, "Banrisul RP", title,
+                                       f"**{qty_text(units)} {ticker}** • Cotação `{funds(quote)}`\n{cost}",
+                                       lambda _, state: trade_coin(economy(state), key, number, ticker, mode, units, quote, bps, target),
+                                       back=back, personal=(key, number))
+                fields = [("quantidade", "Quantidade (até seis casas decimais)", 16, 1)]
+                if mode == "transferencia":
+                    fields.append(("destino", "Carteira CRIPTO ou número da conta", 42, 1))
+                await self.form(title, fields, prepare)(j)
+            card.select([(t, t, funds(c["preco"])) for t, c in rows], choose)
+        navigation(card, lambda j, p: self.crypto(j, key, number, p, mode), back, page, last)
+        await present(i, card, edit=True)
