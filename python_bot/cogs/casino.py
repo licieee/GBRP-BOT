@@ -7,14 +7,14 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from ..presentation import embed_card
+from .bank_ui import BankCard, PRIMARY, navigation, notice, paginate, present
+from .bank_operations import personal_account
 from .economy import (
-    MAX_BALANCE, ZONE, Form, OwnedView, account_for, available, cents,
+    MAX_BALANCE, ZONE, Form, account_for, available,
     economy, funds, ledger, locked,
 )
 from .rg import CharacterError, GUILD
 from .rg_photo import timestamp
-from .whitelist import respond
 
 log = logging.getLogger(__name__)
 RNG = SystemRandom()
@@ -107,19 +107,25 @@ def finish(state, uid, hand, prize, detail):
     if not account or account["numero"] != hand["conta"]:
         player.pop("mao", None)
         return {"cancelled": True}
-    if account["saldo"] + prize > MAX_BALANCE:
+    if hand.get("free"):
+        player["pontos"] = min(MAX_BALANCE, player.get("pontos", 0) + prize)
+    elif locked(account):
+        raise CharacterError("A partida antiga aguarda desbloqueio da conta.")
+    elif account["saldo"] + prize > MAX_BALANCE:
         raise CharacterError("Resultado fora do limite contábil.")
-    if prize:
+    if prize and not hand.get("free"):
         account["saldo"] += prize
         ledger(e, "cassino_retorno", uid, prize, jogo=hand["game"], rodada=hand["id"], conta=hand["conta"])
     row = dict(id=hand["id"], interaction=hand["interaction"], jogo=GAMES[hand["game"]], resultado=detail,
-               entrada=hand["bet"], premio=prize, em=timestamp())
+               entrada=0 if hand.get("free") else hand["bet"], premio=prize, em=timestamp(),
+               recreativa=bool(hand.get("free")))
     player["partidas"] = player.get("partidas", 0) + 1
     player["vitorias"] = player.get("vitorias", 0) + int(prize > hand["bet"])
-    player["resultado"] = player.get("resultado", 0) + prize - hand["bet"]
+    if not hand.get("free"):
+        player["resultado"] = player.get("resultado", 0) + prize - hand["bet"]
     player["historico"] = [*player.get("historico", []), row][-50:]
     player.pop("mao", None)
-    return {**row, "saldo": account["saldo"]}
+    return {**row, "saldo": player["pontos"] if hand.get("free") else account["saldo"]}
 
 
 def settle_blackjack(state, uid, hand):
@@ -143,7 +149,7 @@ def settle_blackjack(state, uid, hand):
                   f"Você: {cards_text(left)} ({a})\nCasa: {cards_text(right)} ({b})")
 
 
-def begin(state, uid, kind, bet, selection, interaction_id):
+def begin(state, uid, kind, bet, selection, interaction_id, *, free=False, account_number=None):
     if kind not in GAMES or not 1000 <= bet <= 50_000:
         raise CharacterError("Informe uma entrada entre R$ 10 e R$ 500.")
     if kind == "roulette" and selection not in {"vermelho", "preto", *(str(n) for n in range(37))}:
@@ -151,7 +157,7 @@ def begin(state, uid, kind, bet, selection, interaction_id):
     now = timestamp()
     date = datetime.fromtimestamp(now / 1000, ZONE).date().isoformat()
     e = economy(state)
-    account = account_for(e, uid)
+    account = personal_account(state, uid, account_number) if free else account_for(e, uid)
     casino = casino_state(state)
     if not casino.get("aberto") or not casino["jogos"].get(kind, True):
         raise CharacterError("Jogo indisponível.")
@@ -164,16 +170,24 @@ def begin(state, uid, kind, bet, selection, interaction_id):
         raise CharacterError("Esta rodada já foi processada.")
     if date != player.get("dia"):
         player.update(dia=date, entradasDia=0, rodadasDia=0)
-    if player.get("rodadasDia", 0) >= 20 or player.get("entradasDia", 0) + bet > 200_000:
+    if player.get("rodadasDia", 0) >= 20 or not free and player.get("entradasDia", 0) + bet > 200_000:
         raise CharacterError("Limite diário atingido.")
     if now - player.get("ultima", 0) < 15_000:
         raise CharacterError("Aguarde o intervalo entre partidas.")
-    if available(account) < bet or account["saldo"] + bet * 36 > MAX_BALANCE:
+    if not free and (available(account) < bet or account["saldo"] + bet * 36 > MAX_BALANCE):
         raise CharacterError("Saldo indisponível ou fora do limite.")
-    account["saldo"] -= bet
-    player.update(ultima=now, entradasDia=player.get("entradasDia", 0) + bet, rodadasDia=player.get("rodadasDia", 0) + 1)
-    row = ledger(e, "cassino_entrada", uid, -bet, jogo=kind, conta=account["numero"], interaction=interaction_id)
-    hand = dict(id=row["id"], interaction=interaction_id, game=kind, bet=bet, conta=account["numero"], em=now)
+    if not free:
+        account["saldo"] -= bet
+        code = ledger(e, "cassino_entrada", uid, -bet, jogo=kind, conta=account["numero"], interaction=interaction_id)["id"]
+    else:
+        from .economy import identifier
+
+        code = identifier("JOGO")
+    player.update(ultima=now, entradasDia=player.get("entradasDia", 0) + (0 if free else bet),
+                  rodadasDia=player.get("rodadasDia", 0) + 1)
+    hand = dict(id=code, interaction=interaction_id, game=kind, bet=1 if free else bet,
+                conta=account["numero"], em=now, free=free)
+    bet = hand["bet"]
     if kind == "blackjack":
         cards = deck()
         hand.update(deck=cards[4:], player=cards[:2], dealer=cards[2:4], rev=0, expira=now + 180_000)
@@ -214,89 +228,102 @@ class Casino(commands.Cog):
         self.settle_expired.cancel()
 
     async def result(self, interaction, uid, outcome):
-        view = None
         if hand := outcome.get("hand"):
-            card = embed_card(section="Cassino RP", title="🃏 Blackjack", protocol=hand["id"], description=(
-                f"**Sua mão:** {cards_text(hand['player'])} ({blackjack_value(hand['player'])})\n"
-                f"**Casa:** {cards_text(hand['dealer'][:1])} 🂠"
-            ))
-            view = OwnedView(interaction.user.id)
+            card = BankCard(interaction.user.id, "Cassino RP", "🃏 Blackjack", (
+                f"**Sua mão** {cards_text(hand['player'])} ({blackjack_value(hand['player'])})\n"
+                f"**Casa** {cards_text(hand['dealer'][:1])} 🂠"
+            ), protocol=hand["id"])
             for name, hit in (("Comprar carta", True), ("Parar", False)):
-                button = discord.ui.Button(label=name)
                 async def move(i, taking=hit):
-                    await i.response.defer()
-                    try:
-                        result = await self.store.update(lambda data: blackjack_move(data, uid, hand["id"], hand["rev"], taking))
-                    except CharacterError as error:
-                        return await respond(i, str(error))
+                    await i.response.defer(thinking=True, ephemeral=True)
+                    result = await self.store.update(lambda data: blackjack_move(data, uid, hand["id"], hand["rev"], taking))
                     await self.result(i, uid, result)
-                button.callback = move
-                view.add_item(button)
+                card.button(name, move, style=PRIMARY)
         elif outcome.get("cancelled"):
-            card = embed_card(section="Cassino RP", title="Partida encerrada", description="A conta original foi removida.")
+            card = BankCard(interaction.user.id, "Cassino RP", "Partida encerrada", "A conta original foi removida.")
         else:
-            card = embed_card(section="Cassino RP", title=outcome["jogo"], description=outcome["resultado"], protocol=outcome["id"])
-            for label, amount in (("Entrada", outcome["entrada"]), ("Retorno", outcome["premio"]), ("Saldo", outcome["saldo"])):
-                card.add_field(name=label, value=funds(amount))
-        await interaction.edit_original_response(embed=card, view=view)
+            points = outcome.get("recreativa")
+            value = f"{outcome['premio']} ponto(s) • Total {outcome['saldo']}" if points else (
+                f"Retorno da partida anterior: {funds(outcome['premio'])}")
+            card = BankCard(interaction.user.id, "Cassino RP", outcome["jogo"],
+                            f"{outcome['resultado']}\n\n**{value}**", protocol=outcome["id"])
+        card.button("Voltar", self.panel_view, emoji="↩️")
+        await present(interaction, card, edit=True)
 
     @app_commands.guilds(GUILD)
     @app_commands.command(name="cassino", description="Central de entretenimento do servidor")
     async def panel(self, interaction: discord.Interaction):
-        uid = str(interaction.user.id)
+        await self.panel_view(interaction)
+
+    async def panel_view(self, i, page=0):
+        uid = str(i.user.id)
         state = await self.store.read()
-        account = economy(state)["contas"].get(uid)
+        e = economy(state)
+        a = e["contas"].get(uid)
         casino = casino_state(state)
         player = casino["jogadores"].get(uid, {})
-        card = embed_card(section="Cassino RP", title="🎰 Royal Casino Gramado", description=(
-            "Entretenimento com créditos internos do RP. Entrada de R$ 10 a R$ 500 por rodada. "
-            "Limite diário de 20 partidas e R$ 2.000 em entradas."
+        card = BankCard(i.user.id, "Cassino RP", "🎰 Royal Casino Gramado", (
+            f"**Situação** {'Aberto' if casino['aberto'] else 'Fechado'} • **Pontos recreativos** `{player.get('pontos', 0)}`\n"
+            f"**Partidas** `{player.get('partidas', 0)}` • Limite de 20 partidas por dia\n\n"
+            "Partidas gratuitas com pontos recreativos separados do patrimônio Banrisul."
+            + ("\nAbra a conta do primeiro personagem para jogar." if not a else "")
         ))
-        card.add_field(name="Situação", value="Aberto" if casino["aberto"] else "Fechado")
-        card.add_field(name="Saldo", value=funds(available(account)) if account else "Sem conta")
-        card.add_field(name="Partidas", value=str(player.get("partidas", 0)))
-        view = OwnedView(interaction.user.id)
-        if hand := player.get("mao"):
-            resume = discord.ui.Button(label="Continuar blackjack")
-            async def resume_hand(i):
-                await i.response.defer()
+        if player.get("mao"):
+            async def resume(j):
                 latest = casino_state(await self.store.read())["jogadores"].get(uid, {}).get("mao")
                 if not latest:
-                    return await respond(i, "Partida já encerrada.")
-                await self.result(i, uid, {"hand": latest})
-            resume.callback = resume_hand
-            view.add_item(resume)
-        elif account and casino["aberto"] and not locked(account):
+                    return await notice(j, "Partida encerrada", "Consulte o histórico.")
+                await self.result(j, uid, {"hand": latest})
+            card.button("Continuar blackjack", resume, emoji="🃏", style=PRIMARY)
+        elif a and casino["aberto"] and not locked(a):
+            number = str(a["numero"])
             for kind, label in GAMES.items():
                 if not casino["jogos"].get(kind, True):
                     continue
-                control = discord.ui.Button(label=label)
-                async def wager(i, game=kind):
-                    async def play(j, fields):
-                        bet = cents(fields["valor"])
-                        value = fields.get("escolha", "").casefold()
-                        result = await self.store.update(lambda data: begin(data, uid, game, bet, value, str(j.id)))
-                        await self.result(j, uid, result)
-                    fields = [("valor", "Entrada em créditos RP", 25, 1)]
-                    if game == "roulette":
-                        fields.append(("escolha", "Vermelho, preto ou número 0 a 36", 15, 1))
-                    await i.response.send_modal(Form(GAMES[game], fields, play))
-                control.callback = wager
-                view.add_item(control)
-        history = discord.ui.Button(label="Histórico")
-        async def show_history(i):
-            latest = casino_state(await self.store.read())["jogadores"].get(uid, {})
-            lines = [
-                f"**{row.get('jogo', 'Partida')}** • {row.get('resultado', '—')}\n"
-                f"Entrada: {funds(row.get('entrada') or 0)} • Retorno: {funds(row.get('premio') or 0)}"
-                for row in reversed(latest.get("historico", [])[-8:])
-            ]
-            await i.response.send_message(embed=embed_card(
-                section="Cassino RP", title="Histórico do cassino", description="\n\n".join(lines) or "Nenhuma partida.",
-            ), ephemeral=True)
-        history.callback = show_history
-        view.add_item(history)
-        await interaction.response.send_message(embed=card, view=view, ephemeral=True)
+
+                async def play(j, kind=kind):
+                    async def run(actor, selection=""):
+                        try:
+                            result = await self.store.update(lambda data: begin(
+                                data, uid, kind, 1000, selection, str(actor.id), free=True, account_number=number,
+                            ))
+                        except CharacterError as error:
+                            return await notice(actor, "Partida indisponível", str(error))
+                        await self.result(actor, uid, result)
+
+                    if kind == "roulette":
+                        async def select(actor, fields):
+                            await run(actor, fields["escolha"].casefold())
+                        return await j.response.send_modal(Form("Roleta RP", (
+                            ("escolha", "Vermelho, preto ou número de 0 a 36", 15, 1),
+                        ), select))
+                    await j.response.defer(thinking=True, ephemeral=True)
+                    await run(j)
+                card.button(label, play, style=PRIMARY)
+        card.button("Histórico", self.history, emoji="📜")
+
+        async def rules(j):
+            detail = BankCard(j.user.id, "Cassino RP", "📘 Regras do Royal Casino", (
+                "Jogue gratuitamente com pontos de entretenimento. A roleta aceita vermelho, preto ou 0 a 36. "
+                "No blackjack, compre cartas ou pare sem ultrapassar 21. Os demais jogos comparam a sua "
+                "combinação ou pontuação com o resultado da casa."
+            ))
+            detail.button("Voltar", self.panel_view, emoji="↩️")
+            await present(j, detail, edit=True)
+
+        card.button("Regras", rules, emoji="📘")
+        navigation(card, self.panel_view)
+        await present(i, card, edit=True)
+
+    async def history(self, i, page=0):
+        player = casino_state(await self.store.read())["jogadores"].get(str(i.user.id), {})
+        rows, page, last = paginate(list(reversed(player.get("historico", []))), page, 8)
+        lines = [f"**{row.get('jogo', 'Partida')}** • `{row.get('id', '—')}`\n{row.get('resultado', '—')}\n"
+                 f"-# {str(row.get('premio', 0)) + ' ponto(s)' if row.get('recreativa') else funds(row.get('premio') or 0)}"
+                 for row in rows]
+        card = BankCard(i.user.id, "Cassino RP", "📜 Histórico", ("\n".join(lines) or "Nenhuma partida.") + f"\n-# Página {page+1}/{last+1}")
+        navigation(card, self.history, self.panel_view, page, last)
+        await present(i, card, edit=True)
 
     @tasks.loop(seconds=30)
     async def settle_expired(self):
