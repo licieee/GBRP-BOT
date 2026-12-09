@@ -4,22 +4,28 @@ import re
 import unicodedata
 from contextlib import suppress
 from datetime import datetime, timezone
+from uuid import uuid4
 
 import discord
 from discord.ext import commands
 
 from ..config import GUILD_ID
-from ..presentation import ACCENTS, embed_card
+from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .discipline import DISCIPLINE_ROLES
-from .economy import Form, OwnedView, in_roles
+from .economy import Form, in_roles
 from .rg import CharacterError
 from .rg_photo import timestamp
 from .whitelist import respond
 
 CATEGORY, SUPPORT, RATINGS, ARCHIVE = 1579370340969357472, 1529857773775360251, 1529645518471303259, 1579370630804017212
 SUPPORT_ROLES = {1531410769223221289, 1531410607939649568, 1531410484652408892}
-TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES
+FOUNDER_ROLE = 1531425079920037988
+DEVELOPER_ID = 565556135722221589
+TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
+CLOSE_DELAY_MS = 5_000
+CLOSE_RETRY_MS = 30_000
+CLOSE_JOB_BATCH = 10
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
 
 
@@ -35,6 +41,43 @@ CATEGORY_GUIDE = {
 
 def tickets(state):
     return state.setdefault("ticketsV42", {"next": 0, "items": {}, "panel": None})
+
+
+def can_manage_panel(interaction):
+    return interaction.guild_id == GUILD_ID and (
+        interaction.user.id == DEVELOPER_ID or in_roles(interaction, {FOUNDER_ROLE})
+    )
+
+
+def get_ticket(state, ticket_id):
+    row = tickets(state)["items"].get(str(ticket_id))
+    if not row:
+        raise CharacterError("Ticket não encontrado.")
+    return row
+
+
+def closure_runs_at(row):
+    return max(row["closeDueAt"] if row.get("closeNotice") else 0, row.get("closeRetryAt") or 0)
+
+
+def scheduled_closures(state):
+    return sorted(
+        (row for row in tickets(state)["items"].values() if row.get("state") == "closing" and row.get("closeDueAt")),
+        key=closure_runs_at,
+    )
+
+
+def schedule_closure(state, ticket_id, author, reason, now, *, from_panel=False):
+    row = get_ticket(state, ticket_id)
+    if row["state"] != "open":
+        raise CharacterError("O ticket já foi encerrado ou tem fechamento agendado.")
+    if str(row["owner"]) == str(author) and not from_panel:
+        raise CharacterError("Outro membro da staff precisa fechar o seu ticket.")
+    row.update(
+        state="closing", closeReason=reason, closeRequestedBy=str(author), closeDueAt=now + CLOSE_DELAY_MS,
+        closeJobId=uuid4().hex, closeNotice=None, closeRetryAt=0, closeTranscriptStarted=False, archived=False,
+    )
+    return row.copy()
 
 
 def protocol(row):
@@ -91,6 +134,8 @@ def ticket_card(row, avatar=None):
     card.add_field(name="📌 Situação", value=f"**{status}**")
     card.add_field(name="🛡️ Responsável", value=f"<@{row['handler']}>" if row.get("handler") else "A definir")
     card.add_field(name="📄 Solicitação", value=str(row.get("reason") or row.get("motivo") or "—")[:1000], inline=False)
+    if row["state"] == "closing" and row.get("closeDueAt"):
+        card.add_field(name="⏳ Fechamento agendado", value=display_time(row["closeDueAt"]), inline=False)
     if row.get("result"):
         card.add_field(name="Resultado", value=str(row["result"])[:1000], inline=False)
     return card
@@ -151,18 +196,24 @@ class Tickets(commands.Cog):
         self.bot, self.store = bot, store
         self.panel_view = PublicPanel(self)
         self.lock = asyncio.Lock()
+        self.closure_changed = asyncio.Event()
+        self.closing_worker = None
 
     async def cog_load(self):
         self.bot.add_view(self.panel_view)
         self.bot.add_dynamic_items(TicketButton)
+        self.closing_worker = asyncio.create_task(self.run_closures(), name="gbrp-ticket-closures")
 
     def cog_unload(self):
+        if self.closing_worker is not None:
+            self.closing_worker.cancel()
         self.panel_view.stop()
         self.bot.remove_dynamic_items(TicketButton)
 
     def controls(self, row):
         view = LoggedView(timeout=None)
-        for action in (("rename", "claim", "close") if row["state"] == "open" else ("reopen", "retry")):
+        actions = {"open": ("rename", "claim", "close"), "closed": ("reopen", "retry")}
+        for action in actions.get(row["state"], ()):
             view.add_item(TicketButton(action, str(row["id"])))
         return view
 
@@ -237,23 +288,149 @@ class Tickets(commands.Cog):
         archive = await self.channel(ARCHIVE)
         if archive.permissions_for(archive.guild.default_role).view_channel:
             raise CharacterError("Proteja o canal de transcrições: ele está visível a @everyone.")
-        batch = bytearray()
+        deadline = datetime.fromtimestamp(row["closeDueAt"] / 1000, timezone.utc)
+        after = datetime.fromtimestamp((row["closeDueAt"] - CLOSE_DELAY_MS) / 1000, timezone.utc)
+        marker = f"{protocol(row)} • fechamento {row['closeJobId']} • "
+        sent = set()
+        if row.get("closeTranscriptStarted"):
+            async for previous in archive.history(after=after, limit=None):
+                if previous.author.id == self.bot.user.id:
+                    sent.update(
+                        card.footer.text for card in previous.embeds if (card.footer.text or "").startswith(marker)
+                    )
+        else:
+            await self.store.update(lambda state: get_ticket(state, row["id"]).update(closeTranscriptStarted=True))
+
+        async def send_part(part, content):
+            part_marker = marker + str(part)
+            if part_marker in sent:
+                return
+            card = embed_card(
+                section="Central de atendimento", title="Transcrição de atendimento", protocol=protocol(row),
+                description=f"**Solicitante:** <@{row['owner']}>\n**Encerrado por:** <@{row['closeRequestedBy']}>"
+                            f"\n**Motivo:** {row['closeReason']}",
+            ).set_footer(text=part_marker)
+            await archive.send(
+                embed=card, file=discord.File(io.BytesIO(content), filename=f"{protocol(row)}-{part}.txt"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        header = f"{protocol(row)} | Fechamento: {deadline.isoformat()} | Motivo: {row['closeReason']}\n\n"
+        batch = bytearray(header.encode())
         part = 1
-        async for message in channel.history(limit=None, oldest_first=True):
+        async for message in channel.history(
+            limit=None, oldest_first=True, before=discord.Object(id=discord.utils.time_snowflake(deadline, high=True)),
+        ):
             details = " ".join(a.url for a in message.attachments)
             line = f"{message.created_at.isoformat()} | {message.author.id} | {message.clean_content} {details}\n".encode()
             if len(batch) + len(line) > 4_000_000:
-                await self.transcript_part(archive, row, part, batch)
+                await send_part(part, batch)
                 part += 1
                 batch.clear()
             batch.extend(line)
-        await self.transcript_part(archive, row, part, batch)
+        await send_part(part, batch)
 
-    @staticmethod
-    async def transcript_part(archive, row, part, data):
-        await archive.send(embed=embed_card(section="Central de atendimento", title="Transcrição de atendimento",
-                                            protocol=protocol(row)),
-                           file=discord.File(io.BytesIO(data), filename=f"{protocol(row)}-{part}.txt"))
+    async def check_close(self, interaction, ticket_id, from_panel):
+        if from_panel:
+            if not can_manage_panel(interaction):
+                raise CharacterError("O painel é exclusivo dos fundadores e do DEV.")
+            row = get_ticket(await self.store.read(), ticket_id)
+        else:
+            row = await self.checked_row(interaction, ticket_id)
+            if str(row["owner"]) == str(interaction.user.id):
+                raise CharacterError("Outro membro da staff precisa fechar o seu ticket.")
+        if row["state"] != "open":
+            raise CharacterError("O ticket já foi encerrado ou tem fechamento agendado.")
+        return row
+
+    async def close_form(self, interaction, ticket_id, *, from_panel=False):
+        await self.check_close(interaction, ticket_id, from_panel)
+
+        async def schedule(i, fields):
+            async with self.lock:
+                latest = await self.check_close(i, ticket_id, from_panel)
+                channel = await self.channel(latest["channel"])
+                row = await self.store.update(lambda state: schedule_closure(
+                    state, ticket_id, i.user.id, fields["motivo"], timestamp(), from_panel=from_panel,
+                ))
+                self.closure_changed.set()
+                try:
+                    await self.notify_closure(channel, row)
+                except discord.HTTPException:
+                    LOG.exception("Falha ao enviar aviso de fechamento do ticket %s. Aviso será tentado novamente.", ticket_id)
+                    return await respond(i, "Fechamento enfileirado. A contagem começa quando o aviso for publicado.")
+            await respond(i, f"Fechamento agendado para `{protocol(row)}` em 5 segundos.")
+
+        await interaction.response.send_modal(Form("Fechar atendimento em 5 segundos", (
+            ("motivo", "Motivo do encerramento", 800, 1),
+        ), schedule))
+
+    async def notify_closure(self, channel, row):
+        card = embed_card(
+            section="Central de atendimento", title="⏳ Fechamento agendado", protocol=protocol(row),
+            colour=ACCENTS["warning"],
+            description=f"Este ticket será fechado e excluído em **5 segundos**.\n\n**Motivo:** {row['closeReason']}",
+        )
+        message = await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+        # Count the grace period from delivery, including time spent in Discord rate limits.
+        when = timestamp() + CLOSE_DELAY_MS
+        await self.store.update(lambda state: get_ticket(state, row["id"]).update(
+            closeNotice=str(message.id), closeDueAt=when, closeRetryAt=0,
+        ))
+
+    async def finalize_closure(self, row):
+        if row["state"] != "closing" or closure_runs_at(row) > timestamp():
+            return
+        ticket_id = row["id"]
+        try:
+            channel = await self.channel(row["channel"])
+        except discord.NotFound:
+            if not row.get("archived"):
+                raise
+        else:
+            if not row.get("closeNotice"):
+                await self.notify_closure(channel, row)
+                return
+            if not row.get("archived"):
+                await self.toggle_writing(channel, row, False)
+                await self.transcript(channel, row)
+                await self.store.update(lambda state: get_ticket(state, ticket_id).update(archived=True))
+            with suppress(discord.NotFound):
+                await channel.delete(reason=f"GBRP • Encerramento agendado de {protocol(row)}")
+        await self.store.update(lambda state: get_ticket(state, ticket_id).update(
+            state="closed", closedAt=timestamp(), deletedAt=timestamp(), closedBy=row["closeRequestedBy"],
+            reviewHandler=row.get("handler") or row["closeRequestedBy"], closeRetryAt=0,
+        ))
+        LOG.info("Ticket %s encerrado e excluído após arquivar a transcrição.", protocol(row))
+
+    async def run_closures(self):
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            self.closure_changed.clear()
+            next_check = 30
+            try:
+                rows = scheduled_closures(await self.store.read())
+                now = timestamp()
+                ready = [row for row in rows if closure_runs_at(row) <= now][:CLOSE_JOB_BATCH]
+                if ready:
+                    for row in ready:
+                        # Wait for any in-flight staff action, then release the lock before Discord I/O.
+                        async with self.lock:
+                            current = get_ticket(await self.store.read(), row["id"])
+                        try:
+                            await self.finalize_closure(current)
+                        except Exception:
+                            LOG.exception("Falha no fechamento automático do ticket %s. Haverá nova tentativa.", row["id"])
+                            await self.store.update(lambda state: get_ticket(state, current["id"]).update(
+                                closeRetryAt=timestamp() + CLOSE_RETRY_MS,
+                            ))
+                    continue
+                if rows:
+                    next_check = min(next_check, max(0, (closure_runs_at(rows[0]) - now) / 1000))
+            except Exception:
+                LOG.exception("Falha ao consultar a fila de fechamento de tickets.")
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.closure_changed.wait(), timeout=next_check)
 
     async def action(self, interaction, ticket_id, action):
         row = await self.checked_row(interaction, ticket_id)
@@ -276,38 +453,25 @@ class Tickets(commands.Cog):
                 ("nome", "Nome curto após o prefixo da categoria", 80, 1),
             ), rename))
         if action == "close":
-            if str(row["owner"]) == str(interaction.user.id) or row["state"] != "open":
-                raise CharacterError("Outro membro da staff precisa encerrar um ticket aberto.")
-            async def close(i, fields):
-                async with self.lock:
-                    latest = await self.checked_row(i, ticket_id)
-                    if latest["state"] != "open" or str(latest["owner"]) == str(i.user.id):
-                        raise CharacterError("Já encerrado ou sem autorização.")
-                    channel = await self.channel(latest["channel"])
-                    await self.transcript(channel, latest)
-                    await self.toggle_writing(channel, latest, False)
-                    latest.update(state="closed", closedAt=timestamp(), closedBy=str(i.user.id), archived=True,
-                                  reviewHandler=latest.get("handler") or str(i.user.id),
-                                  closeReason=fields["motivo"], result=fields["resultado"])
-                    await self.store.update(lambda data: tickets(data)["items"].update({ticket_id: latest}))
-                    await self.refresh(channel, latest)
-                    await respond(i, "Atendimento encerrado e transcrição arquivada.")
-            return await interaction.response.send_modal(Form("Encerrar atendimento", (
-                ("motivo", "Motivo do encerramento", 800, 1), ("resultado", "Resultado", 100, 1),
-            ), close))
+            return await self.close_form(interaction, ticket_id)
+        if row["state"] == "closing":
+            raise CharacterError("O fechamento já está agendado.")
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             row = await self.checked_row(interaction, ticket_id)
+            if row["state"] == "closing":
+                raise CharacterError("O fechamento já está agendado.")
             channel = await self.channel(row["channel"])
             if action == "claim":
                 if row["state"] != "open" or row.get("handler"):
                     raise CharacterError("O ticket já tem responsável ou foi encerrado.")
                 row["handler"] = str(interaction.user.id)
             elif action == "reopen":
-                if row["state"] != "closed":
-                    raise CharacterError("O ticket precisa estar encerrado.")
+                if row["state"] != "closed" or row.get("deletedAt"):
+                    raise CharacterError("Apenas um ticket encerrado com canal existente pode ser reaberto.")
                 await self.toggle_writing(channel, row, True)
                 row.update(state="open", reopenedAt=timestamp(), reopenedBy=str(interaction.user.id))
+                row.pop("closeTranscriptStarted", None)
             elif action != "retry":
                 raise CharacterError("Ação inválida.")
             await self.store.update(lambda state: tickets(state)["items"].update({ticket_id: row}))
@@ -324,23 +488,23 @@ class Tickets(commands.Cog):
                 await channel.set_permissions(member, overwrite=access)
 
     async def dashboard(self, interaction):
-        if not in_roles(interaction, TICKET_STAFF):
-            return await respond(interaction, "Acesso exclusivo à staff.")
+        if not can_manage_panel(interaction):
+            return await respond(interaction, "O painel é exclusivo dos fundadores e do DEV.")
         entries = list(tickets(await self.store.read())["items"].values())
-        card = embed_card(section="Central de atendimento", title="🎫 Administração de tickets")
-        card.add_field(name="Abertos", value=str(sum(row["state"] == "open" for row in entries)))
-        card.add_field(name="Encerrados", value=str(sum(row["state"] == "closed" for row in entries)))
-        for row in entries[-10:][::-1]:
-            card.add_field(name=protocol(row), value=f"{row['state']} • <@{row['owner']}>", inline=False)
-        view = OwnedView(interaction.user.id)
-        control = discord.ui.Button(label="Publicar painel de suporte")
-        control.callback = self.publish_panel
-        view.add_item(control)
-        await interaction.response.send_message(embed=card, view=view, ephemeral=True)
+        card = embed_card(
+            section="Central de atendimento", title="🎫 Administração de tickets",
+            description="Selecione um ticket aberto para informar o motivo e agendar o fechamento.",
+        )
+        active = sorted((row for row in entries if row["state"] == "open"),
+                        key=lambda row: int(row["id"]), reverse=True)
+        for name, state in (("Abertos", "open"), ("Encerrando", "closing"), ("Encerrados", "closed")):
+            card.add_field(name=name, value=str(sum(row["state"] == state for row in entries)))
+        view = TicketDashboard(self, interaction.user.id, card, active)
+        await interaction.response.send_message(embed=view.card(), view=view, ephemeral=True)
 
     async def publish_panel(self, interaction):
-        if not in_roles(interaction, TICKET_STAFF):
-            return await respond(interaction, "Acesso exclusivo à staff.")
+        if not can_manage_panel(interaction):
+            return await respond(interaction, "O painel é exclusivo dos fundadores e do DEV.")
         await interaction.response.defer(ephemeral=True)
         channel = await self.channel(SUPPORT)
         card = embed_card(section="Central de atendimento", title="🎫 Central de suporte",
@@ -357,3 +521,71 @@ class Tickets(commands.Cog):
                 message = await channel.send(embed=card, view=self.panel_view)
                 await self.store.update(lambda state: tickets(state).update(panel=str(message.id)))
         await respond(interaction, f"Painel disponível em {message.jump_url}.")
+
+
+class TicketDashboard(LoggedView):
+    def __init__(self, cog, owner, summary, active):
+        super().__init__(timeout=300)
+        self.cog, self.owner, self.summary, self.active = cog, owner, summary, active
+        self.page = 0
+        self.page_count = max(1, (len(active) + 24) // 25)
+        self.selector = discord.ui.Select(
+            placeholder="Escolher ticket aberto para fechar", options=[], row=0,
+        )
+        self.selector.callback = self.select
+        if active:
+            self.add_item(self.selector)
+        if self.page_count == 1:
+            self.remove_item(self.previous)
+            self.remove_item(self.next)
+        self.update_controls()
+
+    def current_rows(self):
+        return self.active[self.page * 25:(self.page + 1) * 25]
+
+    def update_controls(self):
+        self.previous.disabled = self.page == 0
+        self.next.disabled = self.page + 1 == self.page_count
+        self.selector.options = [
+            discord.SelectOption(
+                label=f"{protocol(row)} • {CATEGORIES.get(row['cat'], 'Outros assuntos')}"[:100],
+                description=f"Solicitante: {row['owner']}", value=str(row["id"]),
+            )
+            for row in self.current_rows()
+        ]
+
+    def card(self):
+        card = self.summary.copy()
+        if not self.active:
+            card.add_field(name="Lista de atendimento", value="Nenhum ticket aberto.", inline=False)
+        else:
+            card.set_footer(text=f"Gramado Brasil Roleplay • Tickets abertos {self.page + 1}/{self.page_count}")
+        return card
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.owner and can_manage_panel(interaction):
+            return True
+        await respond(interaction, "Painel exclusivo dos fundadores e do DEV.")
+        return False
+
+    async def select(self, interaction):
+        try:
+            await self.cog.close_form(interaction, self.selector.values[0], from_panel=True)
+        except CharacterError as error:
+            await respond(interaction, str(error))
+
+    @discord.ui.button(label="Anterior", emoji="⬅️", row=1)
+    async def previous(self, interaction, _):
+        self.page = max(0, self.page - 1)
+        self.update_controls()
+        await interaction.response.edit_message(embed=self.card(), view=self)
+
+    @discord.ui.button(label="Próxima", emoji="➡️", row=1)
+    async def next(self, interaction, _):
+        self.page = min(self.page_count - 1, self.page + 1)
+        self.update_controls()
+        await interaction.response.edit_message(embed=self.card(), view=self)
+
+    @discord.ui.button(label="Publicar painel de suporte", row=1)
+    async def publish(self, interaction, _):
+        await self.cog.publish_panel(interaction)

@@ -1,0 +1,115 @@
+import unittest
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from python_bot.cogs.rg import CharacterError
+from python_bot.cogs.tickets import (
+    CLOSE_DELAY_MS, DEVELOPER_ID, FOUNDER_ROLE, TicketDashboard, Tickets,
+    can_manage_panel, closure_runs_at, schedule_closure, scheduled_closures,
+)
+from python_bot.config import GUILD_ID
+from python_bot.presentation import embed_card
+
+OWNER = 111111111111111111
+STAFF = 222222222222222222
+
+
+def example_state():
+    return {"ticketsV42": {"items": {
+        "42": {"id": "42", "owner": str(OWNER), "state": "open", "channel": "123", "cat": "denuncia"},
+    }}}
+
+
+def ctx(user_id, *roles, guild=GUILD_ID, channel=123):
+    return SimpleNamespace(
+        guild_id=guild, channel_id=channel,
+        user=SimpleNamespace(id=user_id, roles=[SimpleNamespace(id=role) for role in roles]),
+        response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), is_done=lambda: False),
+    )
+
+
+class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state = example_state()
+
+        async def update(transform):
+            return deepcopy(transform(self.state))
+
+        async def read():
+            return deepcopy(self.state)
+
+        self.cog = Tickets(None, SimpleNamespace(read=read, update=update))
+        self.channel = SimpleNamespace(delete=AsyncMock(), send=AsyncMock(return_value=SimpleNamespace(id=789)))
+        self.cog.channel = AsyncMock(return_value=self.channel)
+        self.cog.transcript = AsyncMock()
+        self.cog.toggle_writing = AsyncMock()
+
+    async def test_five_seconds_starts_at_notice_delivery(self):
+        row = schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        self.assertEqual(CLOSE_DELAY_MS, 5000)
+        self.assertEqual(closure_runs_at(row), 0)
+        with patch("python_bot.cogs.tickets.timestamp", return_value=200):
+            await self.cog.finalize_closure(row)
+        notice = self.channel.send.call_args.kwargs["embed"]
+        self.assertIn("5 segundos", notice.description)
+        self.assertIn("Encerrado", notice.description)
+        self.channel.delete.assert_not_awaited()
+        row = scheduled_closures(self.state)[0]
+        self.assertEqual(closure_runs_at(row), 5200)
+        with patch("python_bot.cogs.tickets.timestamp", return_value=5199):
+            await self.cog.finalize_closure(row)
+        self.channel.delete.assert_not_awaited()
+
+    async def test_archival_failure_keeps_channel_and_retry_uses_persisted_job(self):
+        schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        self.state["ticketsV42"]["items"]["42"]["closeNotice"] = "789"
+        row = scheduled_closures(self.state)[0]
+        self.cog.transcript.side_effect = RuntimeError("arquivo indisponível")
+        with patch("python_bot.cogs.tickets.timestamp", return_value=5100):
+            with self.assertRaisesRegex(RuntimeError, "arquivo indisponível"):
+                await self.cog.finalize_closure(row)
+            self.channel.delete.assert_not_awaited()
+            self.assertFalse(self.state["ticketsV42"]["items"]["42"]["archived"])
+            self.cog.transcript.side_effect = None
+            self.cog.transcript.reset_mock()
+
+            async def delete_after_transcript(**_):
+                self.cog.transcript.assert_awaited_once()
+                self.assertTrue(self.state["ticketsV42"]["items"]["42"]["archived"])
+
+            self.channel.delete.side_effect = delete_after_transcript
+            await self.cog.finalize_closure(scheduled_closures(self.state)[0])
+        self.channel.delete.assert_awaited_once()
+        saved = self.state["ticketsV42"]["items"]["42"]
+        self.assertEqual(saved["state"], "closed")
+        self.assertEqual(saved["deletedAt"], 5100)
+        self.assertEqual(saved["closedBy"], str(STAFF))
+        self.assertFalse(scheduled_closures(self.state))
+
+    async def test_only_founders_or_dev_can_close_from_panel(self):
+        self.assertTrue(can_manage_panel(ctx(10, FOUNDER_ROLE)))
+        self.assertTrue(can_manage_panel(ctx(DEVELOPER_ID)))
+        self.assertFalse(can_manage_panel(ctx(DEVELOPER_ID, guild=0)))
+        staff = ctx(STAFF, 1531410769223221289, channel=999)
+        with self.assertRaisesRegex(CharacterError, "fundadores"):
+            await self.cog.check_close(staff, "42", from_panel=True)
+        self.assertEqual(
+            (await self.cog.check_close(ctx(DEVELOPER_ID, channel=999), "42", from_panel=True))["id"], "42",
+        )
+        self.assertEqual(
+            (await self.cog.check_close(ctx(STAFF, 1531410769223221289), "42", from_panel=False))["id"], "42",
+        )
+        schedule_closure(self.state, "42", STAFF, "Motivo", 100)
+        with self.assertRaisesRegex(CharacterError, "agendado"):
+            await self.cog.check_close(ctx(DEVELOPER_ID), "42", from_panel=True)
+
+    async def test_dashboard_paginates_all_open_tickets(self):
+        rows = [dict(id=str(i), owner=str(OWNER), cat="outros") for i in range(1, 53)]
+        view = TicketDashboard(
+            self.cog, DEVELOPER_ID, embed_card(section="Central de atendimento"), rows,
+        )
+        self.assertEqual(len(view.selector.options), 25)
+        view.page = 2
+        view.update_controls()
+        self.assertEqual([item.value for item in view.selector.options], ["51", "52"])
