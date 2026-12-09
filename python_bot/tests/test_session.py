@@ -17,6 +17,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.state = {"ssu": {"mensagem_id": "10"}, "votacao": {"atual": {"mensagem_id": "20"}}}
         self.initial = deepcopy(self.state)
         self.messages = {SSU_CHANNEL: {}, VOTE_CHANNEL: {}}
+        self.edits = AsyncMock()
         self.messages[SSU_CHANNEL][10] = SimpleNamespace(id=10, author=SimpleNamespace(id=100), embeds=[])
         self.messages[VOTE_CHANNEL][20] = SimpleNamespace(id=20, author=SimpleNamespace(id=100), embeds=[])
         self.channels = {id_: self.fake_channel(id_) for id_ in self.messages}
@@ -49,10 +50,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         def partial(message_id):
             async def delete():
                 messages.pop(message_id)
-            return SimpleNamespace(delete=delete)
+
+            async def edit(**kwargs):
+                await self.edits(message_id, **kwargs)
+                messages[message_id].embeds = [kwargs["embed"]]
+
+            return SimpleNamespace(delete=delete, edit=edit)
 
         channel = Mock(spec=discord.TextChannel)
-        channel.guild = SimpleNamespace(id=GUILD_ID)
+        channel.guild = SimpleNamespace(id=GUILD_ID, icon=SimpleNamespace(url="https://cdn.example/brasao.png"))
         channel.history = history
         channel.send = AsyncMock(side_effect=send)
         channel.get_partial_message = Mock(side_effect=partial)
@@ -89,23 +95,57 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         call = self.channels[VOTE_CHANNEL].send.await_args.kwargs
         self.assertEqual(call["content"], f"🔔 <@{DEVELOPER_ID}>")
         self.assertEqual(call["allowed_mentions"].to_dict(), {"parse": [], "users": [DEVELOPER_ID]})
-        self.assertEqual([item.value for item in call["embed"].fields[:3]], ["**19:00**", "**20:30**", "**21:30**"])
-        self.assertIn("🥶", call["embed"].fields[3].value)
+        self.assertEqual([item.label for item in call["view"].children], ["19:00", "20:30", "21:30"])
+        self.assertTrue(all("**0%** · 0 votos" in item.value for item in call["embed"].fields))
+        self.assertIn("🥶", call["embed"].description)
+        self.assertEqual(call["embed"].thumbnail.url, "https://cdn.example/brasao.png")
         self.assertTrue(call["view"].is_persistent())
         poll = self.messages[VOTE_CHANNEL][21]
         self.cog = Session(self.bot, self.store)
         await self.cog.ballot.children[0].callback(self.interaction(message=poll))
+        self.assertIn("**100%** · 1 voto", poll.embeds[0].fields[0].value)
         await self.cog.ballot.children[2].callback(self.interaction(message=poll))
+        self.assertIn("**0%** · 0 votos", poll.embeds[0].fields[0].value)
+        self.assertIn("**100%** · 1 voto", poll.embeds[0].fields[2].value)
         await self.cog.ballot.children[2].callback(self.interaction(member_id=6, message=poll))
+        await self.cog.ballot.children[1].callback(self.interaction(member_id=7, message=poll))
+        self.assertIn("**3 votos no total**", poll.embeds[0].description)
+        self.assertIn("**33%** · 1 voto", poll.embeds[0].fields[1].value)
+        self.assertIn("**67%** · 2 votos", poll.embeds[0].fields[2].value)
+        self.assertEqual(self.edits.await_count, 4)
+        self.assertEqual(self.edits.await_args.args, (poll.id,))
+        self.assertEqual(self.edits.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+        self.channels[VOTE_CHANNEL].send.assert_awaited_once()
         await self.cog.apply_action(staff, "resultado")
         card = self.channels[VOTE_CHANNEL].send.await_args.kwargs["embed"]
-        self.assertEqual([field.value for field in card.fields[:3]],
-                         ["**19:00**\n0 voto(s)", "**20:30**\n0 voto(s)", "**21:30**\n2 voto(s)"])
+        self.assertIn("**67%** · 2 votos", card.fields[2].value)
         self.assertIn("21:30", card.fields[-1].value)
         self.assertNotIn(poll.id, self.messages[VOTE_CHANNEL])
         old_vote = self.interaction(message=poll)
         await self.cog.ballot.children[1].callback(old_vote)
         self.assertIn("encerrada", old_vote.edit_original_response.await_args.kwargs["content"])
+
+    async def test_restart_updates_existing_poll_and_retries_a_failed_tally_edit(self):
+        await self.cog.apply_action(self.interaction(staff=True), "votacao", poll_fields(POLL_INPUT))
+        poll = self.messages[VOTE_CHANNEL][21]
+        saved = self.state["sessaoTeste"]
+        saved["publicados"]["votacao"].pop("versaoVotos")
+        saved["votacao"]["votos"] = {"5": 0}
+        restarted = Session(self.bot, self.store)
+        self.assertTrue(await restarted.sync())
+        self.assertIn("**100%** · 1 voto", poll.embeds[0].fields[0].value)
+
+        self.edits.side_effect = discord.HTTPException(Mock(status=503), "Unavailable")
+        click = self.interaction(member_id=6, message=poll)
+        with self.assertLogs("GBRP", level="ERROR"):
+            await restarted.ballot.children[1].callback(click)
+        click.edit_original_response.assert_awaited_once_with(content="✅ Seu voto em **20:30** foi registrado.")
+        self.assertIn("**1 voto no total**", poll.embeds[0].description)
+        self.edits.side_effect = None
+        self.assertTrue(await restarted.sync())
+        self.assertIn("**2 votos no total**", poll.embeds[0].description)
+        self.assertIn("**50%** · 1 voto", poll.embeds[0].fields[1].value)
+        self.channels[VOTE_CHANNEL].send.assert_awaited_once()
 
     async def test_start_and_close_replace_only_test_announcements(self):
         staff = self.interaction(staff=True)
