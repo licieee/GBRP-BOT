@@ -47,7 +47,7 @@ def reminder_card(identities):
             "Você não precisa refazer o RG nem criar o personagem de novo."
         ),
     )
-    card.add_field(name="📷 Como enviar", value="Use `/atualizar rg` no servidor e anexe a nova foto.", inline=False)
+    card.add_field(name="📷 Como enviar", value="Use `/atualizar rg` no servidor, escolha o personagem e envie a foto na DM do bot.", inline=False)
     card.add_field(name="RGs aguardando envio", value=profiles, inline=False)
     card.add_field(name="📅 Prazo para aprovação", value=DEADLINE_TEXT, inline=False)
     return card

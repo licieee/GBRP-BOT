@@ -164,6 +164,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
         self._attempts = {}
         self._photo_decode = asyncio.Lock()
         self._uploads: dict[int, PhotoUpload] = {}
+        self._opening_uploads: set[int] = set()
 
     async def cog_load(self):
         state = await self.store.read()
@@ -214,15 +215,14 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             raise CampaignError("Este pedido já foi analisado ou deixou de corresponder ao RG.")
         return entry
 
-    @app_commands.command(name="rg", description="Envia nova foto para um RG já existente")
-    @app_commands.describe(foto="Opcional. Deixe em branco para enviar a foto pela DM", personagem="Qual RG do jogador?")
+    @app_commands.command(name="rg", description="Solicita o envio da nova foto do RG pela DM")
+    @app_commands.describe(personagem="Escolha o personagem cujo RG você quer atualizar")
     @app_commands.choices(personagem=[
         app_commands.Choice(name="Personagem 1", value=1),
         app_commands.Choice(name="Personagem 2", value=2),
     ])
     async def atualizar_rg(
-        self, interaction: discord.Interaction, foto: discord.Attachment | None = None,
-        personagem: app_commands.Choice[int] | None = None,
+        self, interaction: discord.Interaction, personagem: app_commands.Choice[int],
     ):
         try:
             self.require_open()
@@ -230,22 +230,11 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                 raise CampaignError("Comando exclusivo do Gramado Brasil Roleplay.")
             await interaction.response.defer(ephemeral=True)
             initial = await self.store.read()
-            keys = [slot_key(interaction.user.id, slot) for slot in (1, 2)]
-            existing = [key for key in keys if key in initial["rgs"]]
-            if personagem is None and len(existing) > 1:
-                raise CampaignError("Selecione o personagem que deseja atualizar.")
-            key = keys[personagem.value - 1] if personagem else (existing or keys)[0]
+            key = slot_key(interaction.user.id, personagem.value)
             entry = campaign_entry(initial, key)
             if not entry or entry["status"] not in {"aguardando", "negado"}:
                 raise CampaignError("O RG está fora da campanha ou já tem pedido enviado.")
-            number = str(entry["numero"])
-            if foto is None:
-                await self.open_upload(interaction, key, number)
-            else:
-                content = await self.read_photo(foto)
-                await self.submit(interaction.guild, key, content, number)
-                self._uploads.pop(interaction.user.id, None)
-                await self.respond(interaction, SENT_TEXT)
+            await self.open_upload(interaction, key, str(entry["numero"]))
         except CampaignError as error:
             log.warning("[RG FOTO] Envio pelo comando recusado | usuário=%s | motivo=%s", interaction.user.id, error)
             await self.respond(interaction, str(error))
@@ -286,6 +275,13 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
     async def open_upload(self, interaction, key, number):
         _, slot = owner_and_slot(key)
         user = interaction.user
+        if user.id in self._opening_uploads:
+            raise CampaignError("Já estou abrindo uma DM para você. Aguarde a resposta do pedido anterior.")
+        previous = self._uploads.get(user.id)
+        if previous and previous.busy:
+            raise CampaignError("Já estou processando sua foto. Aguarde a confirmação na DM.")
+        self._opening_uploads.add(user.id)
+        self._uploads.pop(user.id, None)
         try:
             prompt = await user.send(
                 f"📷 **Atualização de foto do RG • Personagem {slot}**\n"
@@ -294,11 +290,21 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                 "Se estiver usando a DM para enviar provas de punição, use **Responder** nesta mensagem.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except discord.HTTPException as error:
-            log.warning("[RG FOTO] DM indisponível | usuário=%s | HTTP=%s", user.id, error.status)
-            raise CampaignError("Não consegui abrir sua DM. Habilite mensagens diretas do servidor e tente novamente.") from error
-        self._uploads[user.id] = PhotoUpload(key, number, prompt.channel.id, prompt.id, timestamp() + UPLOAD_TTL_MS)
-        await self.respond(interaction, "Abra a DM do bot e envie uma foto anexada em até 10 minutos.")
+            self._uploads[user.id] = PhotoUpload(key, number, prompt.channel.id, prompt.id, timestamp() + UPLOAD_TTL_MS)
+        except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as error:
+            log.warning("[RG FOTO] DM indisponível | usuário=%s | erro=%s | HTTP=%s",
+                        user.id, type(error).__name__, getattr(error, "status", None))
+            raise CampaignError(
+                "Não consegui enviar as instruções pela DM. No menu do servidor GBRP, abra **Configurações de "
+                "privacidade** e habilite **Mensagens diretas**. Abra a conversa privada com o bot e use "
+                "**/atualizar rg** novamente no servidor."
+            ) from error
+        finally:
+            self._opening_uploads.discard(user.id)
+        await self.respond(
+            interaction, f"📬 Enviei as instruções na DM para o **Personagem {slot}**. "
+            "Abra a DM do bot e envie a foto anexada em até **10 minutos**.",
+        )
 
     def captures_upload(self, message):
         upload = self._uploads.get(message.author.id)

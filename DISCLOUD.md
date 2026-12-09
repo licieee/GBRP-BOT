@@ -121,9 +121,10 @@ tradicionais. Ao editar um RG publicado em Components V2 ou aprovar sua
 nova foto, o bot publica a ficha clássica no mesmo canal e atualiza o
 vínculo do cadastro. A mensagem anterior aponta para a ficha atual.
 
-Se o seletor de fotos do celular travar, execute `/atualizar rg` sem
-preencher o campo de foto. Se houver dois personagens, selecione o correto.
-Na DM do bot, envie uma única foto anexada, sem texto, em até 10 minutos.
+Execute `/atualizar rg` no servidor e selecione o personagem. O comando
+confirma em uma resposta privada e envia as instruções na DM. Envie uma
+única foto anexada na DM do bot, sem texto, em até 10 minutos. Se a DM
+estiver fechada, libere as mensagens diretas do servidor e repita o comando.
 Se estiver enviando provas de punição na mesma DM, use **Responder** na
 mensagem de atualização do RG. A foto vai para o canal privado de revisão.
 Os eventos de envio e falhas de validação aparecem com o prefixo
