@@ -1,7 +1,7 @@
 # Importação do dados.json na Discloud
 
-Este aplicativo executa somente a importação. O bot V46.1 continua no
-projeto principal. Use um aplicativo temporário separado para a migração.
+Este aplicativo executa somente a importação. Use um aplicativo
+temporário separado do bot Python para a migração.
 
 A tabela InnoDB `gbrp_v46_1_snapshot` guarda, em `payload`, o JSON integral
 como bytes e, em `sha256`, o hash do arquivo. Personagens, punições, tickets,
@@ -29,9 +29,7 @@ diferente, a importação é interrompida e o registro existente é preservado.
    localmente e dispensa o MySQL.
 
 O backup corresponde ao momento em que o arquivo foi exportado. Se o bot
-atual continuar ativo, faça uma exportação final no momento da troca. Para
-transferir os anexos, copie também as pastas `rg_fotos/`,
-`punicoes_provas/` e `comunicados_midias/` do host anterior. O JSON guarda
-as referências e os arquivos binários precisam ser copiados separadamente.
+atual continuar ativo, faça uma exportação final no momento da troca. O JSON contém referências a anexos antigos. A importação preserva
+as referências. O conteúdo de arquivos ausentes do JSON não está no backup.
 
 [Acesso ao MySQL pela rede privada](https://docs.discloud.com/platform-features/databases.md)

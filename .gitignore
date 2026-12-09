@@ -8,3 +8,6 @@
 /rg_fotos/
 /comunicados_midias/
 /punicoes_provas/
+
+__pycache__/
+.venv/

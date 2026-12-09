@@ -1,0 +1,136 @@
+"""Async MySQL storage compatible with the V46.1 Discloud tables."""
+
+import asyncio
+import hashlib
+import json
+from collections.abc import Callable
+from typing import Any, TypeVar
+
+from mysql.connector.aio import connect
+
+from .config import DatabaseSettings
+
+T = TypeVar("T")
+State = dict[str, Any]
+
+SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS gbrp_estado (
+           id TINYINT UNSIGNED PRIMARY KEY, payload LONGBLOB NOT NULL
+       ) ENGINE=InnoDB""",
+    """CREATE TABLE IF NOT EXISTS gbrp_anexos (
+           id VARCHAR(100) CHARACTER SET ascii PRIMARY KEY, payload LONGBLOB NOT NULL
+       ) ENGINE=InnoDB""",
+    """CREATE TABLE IF NOT EXISTS gbrp_backups (
+           id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+           criado TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+           motivo VARCHAR(30) NOT NULL, payload LONGBLOB NOT NULL
+       ) ENGINE=InnoDB""",
+)
+
+
+def decode_state(payload: bytes) -> State:
+    state = json.loads(payload.decode("utf-8-sig"))
+    if not isinstance(state, dict) or not isinstance(state.get("rgs"), dict):
+        raise ValueError("Estado inválido: seção rgs ausente ou inválida.")
+    return state
+
+
+class MySQLStorage:
+    def __init__(self, settings: DatabaseSettings):
+        self.settings = settings
+        self._connection = None
+        self._mutex = asyncio.Lock()
+
+    async def __aenter__(self):
+        settings = self.settings
+        self._connection = await connect(
+            host=settings.host, port=settings.port, database=settings.database,
+            user=settings.user, password=settings.password, autocommit=True,
+            charset="utf8mb4", connection_timeout=8, read_timeout=20, write_timeout=20,
+        )
+        try:
+            await self._initialize()
+        except BaseException:
+            await self._connection.close()
+            self._connection = None
+            raise
+        return self
+
+    async def __aexit__(self, *_):
+        async with self._mutex:
+            await self._connection.close()
+            self._connection = None
+
+    async def _initialize(self) -> None:
+        # Same lock name as mysql-runtime.js for the private Discloud database.
+        digest = hashlib.sha256(("/" + self.settings.database).encode()).hexdigest()
+        async with await self._connection.cursor() as cursor:
+            await cursor.execute("SELECT GET_LOCK(%s, 0)", ("gbrp:" + digest[:48],))
+            if await cursor.fetchone() != (1,):
+                raise RuntimeError("Já existe outra instância do GBRP neste banco.")
+            for statement in SCHEMA:
+                await cursor.execute(statement)
+            await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1")
+            row = await cursor.fetchone()
+            if row:
+                decode_state(row[0])
+                return
+            await cursor.execute(
+                "SELECT payload, sha256 FROM gbrp_v46_1_snapshot WHERE snapshot_id=1"
+            )
+            snapshot = await cursor.fetchone()
+            if not snapshot or hashlib.sha256(snapshot[0]).digest() != snapshot[1]:
+                raise RuntimeError("Importe um snapshot V46.1 válido antes de iniciar o bot.")
+            decode_state(snapshot[0])
+            await cursor.execute("INSERT INTO gbrp_estado (id, payload) VALUES (1, %s)", (snapshot[0],))
+
+    async def read(self) -> State:
+        async with self._mutex, await self._connection.cursor() as cursor:
+            await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1")
+            row = await cursor.fetchone()
+            if not row:
+                raise RuntimeError("Estado do bot ausente no MySQL.")
+            return decode_state(row[0])
+
+    async def update(self, mutate: Callable[[State], T], *, backup: str | None = None) -> T:
+        async with self._mutex:
+            await self._connection.start_transaction()
+            try:
+                async with await self._connection.cursor() as cursor:
+                    await cursor.execute("SELECT payload FROM gbrp_estado WHERE id=1 FOR UPDATE")
+                    row = await cursor.fetchone()
+                    if not row:
+                        raise RuntimeError("Estado do bot ausente no MySQL.")
+                    source = row[0]
+                    state = decode_state(source)
+                    value = mutate(state)
+                    if backup:
+                        await cursor.execute(
+                            "INSERT INTO gbrp_backups (motivo, payload) VALUES (%s, %s)",
+                            (backup, source),
+                        )
+                        await cursor.execute("SELECT id FROM gbrp_backups ORDER BY id DESC LIMIT 1 OFFSET 30")
+                        old = await cursor.fetchone()
+                        if old:
+                            await cursor.execute("DELETE FROM gbrp_backups WHERE id<=%s", old)
+                    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    await cursor.execute("UPDATE gbrp_estado SET payload=%s WHERE id=1", (payload.encode(),))
+                await self._connection.commit()
+                return value
+            except BaseException:
+                await self._connection.rollback()
+                raise
+
+    async def save_attachment(self, key: str, payload: bytes) -> None:
+        async with self._mutex, await self._connection.cursor() as cursor:
+            await cursor.execute("INSERT INTO gbrp_anexos (id, payload) VALUES (%s, %s)", (key, payload))
+
+    async def read_attachment(self, key: str) -> bytes | None:
+        async with self._mutex, await self._connection.cursor() as cursor:
+            await cursor.execute("SELECT payload FROM gbrp_anexos WHERE id=%s", (key,))
+            row = await cursor.fetchone()
+            return bytes(row[0]) if row else None
+
+    async def remove_attachment(self, key: str) -> None:
+        async with self._mutex, await self._connection.cursor() as cursor:
+            await cursor.execute("DELETE FROM gbrp_anexos WHERE id=%s", (key,))

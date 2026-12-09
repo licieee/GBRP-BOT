@@ -1,4 +1,0 @@
-V46.1 — Deputado Estadual e Desembargador
-Inclui os dois cargos com os IDs corrigidos, totalizando 15 novos cargos em relação à V45.
-Substitua somente bot.js; preserve dados.json e pastas de anexos. Mantenha discord.js@14.25.1.
-Seis testes simulados de funcionais aprovados; sintaxe verificada. Sem conexão ao Discord real.

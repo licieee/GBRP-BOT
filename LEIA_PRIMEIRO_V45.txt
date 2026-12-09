@@ -1,9 +1,0 @@
-GBRP V45 — COMANDO /funcional
-1. Faça backup do bot.js, dados.json, rg_fotos e punicoes_provas.
-2. Mantenha discord.js@14.25.1 (ou versão compatível mais recente), json-bigint e os demais pacotes atuais.
-3. Desligue o bot, substitua somente bot.js, inicie novamente. Não substitua dados.json. Mantenha Server Members Intent ativado.
-4. Execute /funcional para consultar as próprias identidades funcionais de RP, com resposta privada. O parâmetro personagem é opcional; sem ele, mostra todos os RGs aprovados do titular.
-5. A emissão e atualização dependem dos cargos institucionais existentes. Se houver vínculo pendente, use Vincular personagem; depois execute /funcional novamente. Suspensões administrativas continuam válidas.
-6. O comando é registrado apenas no Gramado e não permite consultar outros membros; /policial consultar e /painel documentos permanecem como antes.
-7. A nova consulta é textual em Components V2, sem fotografia; os anexos da V44 permanecem inalterados.
-Validação local: node --check, 154 testes de regressão e 12 novos testes simulados. Não testado em servidor Discord real. Os testes incluídos não precisam ser enviados à hospedagem.
