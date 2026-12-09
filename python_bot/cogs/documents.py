@@ -148,22 +148,98 @@ def format_date(value):
     return datetime.fromtimestamp(value / 1000, ZONE).strftime("%d/%m/%Y") if value else "—"
 
 
-class BindingView(LoggedView):
-    def __init__(self, cog, owner, codes, profiles):
-        super().__init__(timeout=300)
-        self.cog, self.owner = cog, owner
-        self.selection = discord.ui.Select(placeholder="Escolha a instituição e o personagem", options=[
-            discord.SelectOption(label=f"{INSTITUTIONS[code][1]} • Personagem {owner_and_slot(key)[1]}"[:100],
-                                 value=f"{code}:{key}")
-            for code in codes for key in profiles
-        ][:25])
-        self.selection.callback = self.bind
-        self.add_item(self.selection)
+def functional_cards(owner, profiles, documents, personagem=None, thumbnail=None):
+    status_style = {
+        "ativo": ("🟢 ATIVA", 0x25A87A), "suspenso": ("🟡 SUSPENSA", 0xE3A535),
+        "revogado": ("🔴 REVOGADA", 0xD95261), "vencido": ("🔴 VENCIDA", 0xD95261),
+    }
+    cards = []
+    for key, rg in profiles.items():
+        _, slot = owner_and_slot(key)
+        if personagem is not None and slot != personagem:
+            continue
+        selected = {}
+        for item in sorted(documents.values(), key=lambda doc: doc.get("em") or 0):
+            if (
+                str(item.get("uid")) == key and item.get("rg") == rg["numero"]
+                and item.get("tipo") == "funcional" and item.get("v41Instituicao") and not item.get("arquivadoEm")
+            ):
+                selected[item["v41Instituicao"]] = item
+        identity = f"**{discord.utils.escape_markdown(str(rg.get('nome') or '—')[:100])}**\n"
+        identity += f"Personagem **{slot}**  •  RG `{rg['numero']}`  •  <@{owner}>"
+        if not selected:
+            cards.append(embed_card(
+                section="Registro institucional", title="🪪 Identidade funcional", thumbnail=thumbnail,
+                description=identity + "\n\nNenhuma identidade funcional emitida para este personagem.",
+            ))
+        for item in selected.values():
+            status, colour = status_style.get(document_status(item), ("⚪ INDISPONÍVEL", 0x788493))
+            card = embed_card(
+                section="Registro institucional", title="🪪 " + str(item.get("instituicao") or "Identidade funcional")[:240],
+                description=identity, protocol=item.get("matricula") or item["id"], colour=colour, thumbnail=thumbnail,
+            )
+            card.add_field(name="🛡️ Cargo ou classificação", value=str(item.get("cargo") or "Integrante")[:256], inline=False)
+            card.add_field(name="📌 Situação", value=f"**{status}**", inline=True)
+            card.add_field(name="📅 Emissão", value=format_date(item.get("em")), inline=True)
+            card.add_field(name="⌛ Validade", value=format_date(item["validade"]) if item.get("validade") else "Vínculo institucional", inline=True)
+            if document_status(item) == "suspenso" and item.get("suspensoAte"):
+                card.add_field(name="Suspensão até", value=format_date(item["suspensoAte"]), inline=False)
+            cards.append(card)
+    if not cards:
+        cards.append(embed_card(
+            section="Registro institucional", title="🪪 Identidade funcional", thumbnail=thumbnail,
+            description=f"**Titular:** <@{owner}>\n\nNenhum RG aprovado para esta consulta.",
+        ))
+    return cards
 
-    async def bind(self, interaction):
+
+class FunctionalView(LoggedView):
+    def __init__(self, cog, owner, viewer, cards, codes, profiles):
+        super().__init__(timeout=300)
+        self.cog, self.owner, self.viewer, self.cards = cog, owner, viewer, cards
+        self.page = 0
+        if len(cards) == 1:
+            self.remove_item(self.previous)
+            self.remove_item(self.next)
+        if owner == viewer and codes and profiles:
+            for key in profiles:
+                _, slot = owner_and_slot(key)
+                selection = discord.ui.Select(placeholder=f"Vincular instituição • Personagem {slot}", options=[
+                    discord.SelectOption(label=INSTITUTIONS[code][1][:100], value=f"{code}:{key}") for code in codes
+                ])
+                async def bind_callback(interaction, select=selection):
+                    await self.bind(interaction, select.values[0])
+                selection.callback = bind_callback
+                self.add_item(selection)
+
+    def current(self):
+        card = self.cards[self.page].copy()
+        if len(self.cards) > 1:
+            card.set_footer(text=f"Gramado Brasil Roleplay • Identidade funcional {self.page + 1}/{len(self.cards)}")
+        self.previous.disabled = self.page == 0
+        self.next.disabled = self.page == len(self.cards) - 1
+        return card
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.viewer and interaction.guild_id == GUILD_ID:
+            return True
+        await interaction.response.send_message("Painel de outro jogador.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Anterior", emoji="⬅️", style=discord.ButtonStyle.secondary)
+    async def previous(self, interaction, _):
+        self.page = max(0, self.page - 1)
+        await interaction.response.edit_message(embed=self.current(), view=self)
+
+    @discord.ui.button(label="Próxima", emoji="➡️", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction, _):
+        self.page = min(len(self.cards) - 1, self.page + 1)
+        await interaction.response.edit_message(embed=self.current(), view=self)
+
+    async def bind(self, interaction, selection):
         if interaction.user.id != self.owner or interaction.guild_id != GUILD_ID:
             return await interaction.response.send_message("Painel de outro jogador.", ephemeral=True)
-        code, key = self.selection.values[0].split(":", 1)
+        code, key = selection.split(":", 1)
         roles = await self.cog.roles_for(interaction.guild, self.owner)
         def set_binding(data):
             sync_member(data, self.owner, roles)
@@ -218,38 +294,16 @@ class Documents(commands.Cog):
         profiles = valid_profiles(data, owner)
         person = data.get("v41Institucional", {}).get(str(owner), {})
         pending = [code for code in person.get("codigos", []) if code not in person.get("escolhas", {})]
-        card = embed_card(section="Registro institucional", title="🪪 Identidade funcional", description=f"Titular: <@{owner}>")
-        if not profiles or personagem is not None and slot_key(owner, personagem) not in profiles:
-            card.add_field(name="RG", value="Nenhum RG aprovado para esta consulta.", inline=False)
-        for key, rg in profiles.items():
-            _, slot = owner_and_slot(key)
-            if personagem is not None and slot != personagem:
-                continue
-            card.add_field(name=f"Personagem {slot}", value=f"{rg.get('nome', '—')} • RG {rg['numero']}", inline=False)
-            selected = {}
-            for item in sorted(data.get("documentos", {}).values(), key=lambda doc: doc.get("em") or 0):
-                if (
-                    str(item.get("uid")) == key and item.get("rg") == rg["numero"]
-                    and item.get("tipo") == "funcional" and item.get("v41Instituicao") and not item.get("arquivadoEm")
-                ):
-                    selected[item["v41Instituicao"]] = item
-            for item in selected.values():
-                if len(card.fields) >= 23 or len(card) > 5000:
-                    break
-                card.add_field(name=str(item.get("instituicao") or "Instituição")[:256], value=(
-                    f"Classificação: {item.get('cargo') or 'Integrante'}\n"
-                    f"Matrícula: {item.get('matricula') or item['id']}\n"
-                    f"Emissão: {format_date(item.get('em'))}\n"
-                    f"Validade: {format_date(item['validade']) if item.get('validade') else 'Vínculo institucional'}\n"
-                    f"Situação: {NAMES.get(document_status(item), 'Indisponível')}"
-                )[:800], inline=False)
-            if not selected:
-                card.add_field(name="Identidade funcional", value="Nenhuma emitida para este personagem.", inline=False)
+        target = pessoa or interaction.user
+        pending = [code for code in pending if code in INSTITUTIONS]
+        cards = functional_cards(owner, profiles, data.get("documentos", {}), personagem,
+                                 target.display_avatar.url)
         if pending:
-            card.add_field(name="Vínculo pendente", value=" • ".join(INSTITUTIONS[code][1] for code in pending)[:950],
-                           inline=False)
-        view = BindingView(self, owner, pending, profiles) if pending and profiles and owner == interaction.user.id else None
-        await interaction.edit_original_response(embed=card, view=view)
+            codes = " • ".join(INSTITUTIONS[code][1] for code in pending)
+            for card in cards:
+                card.add_field(name="🔗 Vínculo pendente", value=codes[:1000], inline=False)
+        view = FunctionalView(self, owner, interaction.user.id, cards, pending, profiles)
+        await interaction.edit_original_response(embed=view.current(), view=view if view.children else None)
 
     async def dashboard(self, interaction):
         from .announcements import ADMIN_ROLES

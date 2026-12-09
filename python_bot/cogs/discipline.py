@@ -7,7 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from ..config import GUILD_ID, STAFF_ROLES
+from ..config import GUILD_ID, RG_REVIEW_ROLE, STAFF_ROLES
 from ..presentation import display_time, embed_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView
 from ..storage import MySQLStorage
@@ -27,6 +27,10 @@ def disciplinary_access(interaction):
     return interaction.guild_id == GUILD_ID and any(
         role.id in DISCIPLINE_ROLES for role in getattr(interaction.user, "roles", ())
     )
+
+
+def management_access(interaction):
+    return has_rules(interaction, STAFF_ROLES | DISCIPLINE_ROLES | {RG_REVIEW_ROLE})
 
 
 def visible_history(data, owner):
@@ -157,14 +161,14 @@ class Discipline(commands.Cog):
         await self.render(interaction, pessoa.id, 0)
 
     async def dashboard(self, interaction):
-        if not disciplinary_access(interaction):
+        if not management_access(interaction):
             return await respond(interaction, "Acesso disciplinar negado.")
         records = (await self.store.read()).get("disciplina", {}).get("registros", {})
         card = embed_card(section="Registro disciplinar", title="⚖️ Central de punições",
                           description="Registros oficiais da equipe de moderação.")
         for label in ("Ativa", "Arquivada", "Revogada", "Cumprida"):
             card.add_field(name=label, value=str(sum(status(row) == label for row in records.values())))
-        view = DisciplinePanel(self, interaction.user.id, manage=has_rules(interaction, MANAGERS))
+        view = DisciplinePanel(self, interaction.user.id, can_apply=disciplinary_access(interaction))
         await interaction.response.send_message(embed=card, view=view, ephemeral=True)
 
     async def confirm_penalty(self, interaction, expected, evidence_files):
@@ -295,11 +299,11 @@ class Discipline(commands.Cog):
         return files[:8]
 
     async def manage_form(self, interaction, action):
-        if not has_rules(interaction, MANAGERS):
-            return await respond(interaction, "Somente a direção pode gerenciar punições.")
+        if not management_access(interaction):
+            return await respond(interaction, "Apenas a staff pode gerenciar punições.")
         from .economy import Form
         async def manage(i, fields):
-            if not has_rules(i, MANAGERS):
+            if not management_access(i):
                 raise DisciplineError("Acesso negado.")
             async with self.lock:
                 data = await self.store.read()
@@ -321,6 +325,7 @@ class Discipline(commands.Cog):
                         record.update(revogada=True, revogadaEm=now, revogadaPor=author, motivoRevogacao=fields["motivo"])
                     return record
                 row = await self.store.update(change, backup="disciplina_" + action)
+                LOG.info("[DISCIPLINA] %s | protocolo=%s | responsável=%s", action, code, author)
                 if row["tipo"] == "escrita":
                     await self.sync_warning_roles(i.guild, row["alvo"])
                 await self.publish_penalty(i.guild, row)
@@ -511,19 +516,21 @@ class ApplyModal(LoggedModal):
 
 
 class DisciplinePanel(LoggedView):
-    def __init__(self, cog, owner, manage):
+    def __init__(self, cog, owner, can_apply):
         super().__init__(timeout=300)
         self.cog, self.owner = cog, owner
-        self.revoke.disabled = self.archive.disabled = not manage
+        self.begin.disabled = not can_apply
 
     async def interaction_check(self, interaction):
-        if interaction.user.id == self.owner and disciplinary_access(interaction):
+        if interaction.user.id == self.owner and management_access(interaction):
             return True
         await respond(interaction, "Painel de outra pessoa ou sem permissão.")
         return False
 
     @discord.ui.button(label="Aplicar punição", style=discord.ButtonStyle.primary)
     async def begin(self, interaction, _):
+        if not disciplinary_access(interaction):
+            return await respond(interaction, "Seu cargo não pode aplicar punições.")
         view = LoggedView(timeout=300)
         control = discord.ui.UserSelect(placeholder="Selecione o membro")
         async def member_selected(i):
