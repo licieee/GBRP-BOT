@@ -1,5 +1,7 @@
 import asyncio
 import io
+import re
+import unicodedata
 from contextlib import suppress
 
 import discord
@@ -20,6 +22,15 @@ TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
 
 
+CATEGORY_PREFIX = {"denuncia": "report", "apelacao": "apelacao", "tecnico": "suporte", "outros": "outros"}
+CATEGORY_GUIDE = {
+    "denuncia": "Informe os envolvidos, descreva o ocorrido e anexe prints ou vídeos relevantes.",
+    "apelacao": "Informe qual decisão deseja recorrer e apresente o contexto e as evidências.",
+    "tecnico": "Informe o comando ou recurso afetado e como reproduzir o erro. Guarde senhas e tokens em privado.",
+    "outros": "Descreva o que você precisa e anexe materiais que ajudem a equipe a entender a solicitação.",
+}
+
+
 def tickets(state):
     return state.setdefault("ticketsV42", {"next": 0, "items": {}, "panel": None})
 
@@ -28,17 +39,52 @@ def protocol(row):
     return f"GBRP-{int(row['id']):04}"
 
 
+def channel_name(kind, user_name, fallback):
+    prefix = CATEGORY_PREFIX[kind]
+    clean = unicodedata.normalize("NFKD", user_name).encode("ascii", "ignore").decode().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", clean).strip("-") or str(fallback)
+    return f"{prefix}-{slug[:100 - len(prefix) - 1].rstrip('-')}"
+
+
+def reserve_ticket(state, owner, kind, reason):
+    data = tickets(state)
+    existing = next((row for row in data["items"].values() if str(row.get("owner")) == owner
+                     and row.get("cat") == kind and row.get("state") != "failed"), None)
+    if existing:
+        reference = protocol(existing)
+        location = f" (<#{existing['channel']}>)" if existing.get("channel") and existing["state"] == "open" else ""
+        raise CharacterError(
+            f"Você já abriu um ticket nessa categoria: `{reference}`{location}. "
+            "Se precisar retomar o assunto, peça à staff para reabrir o atendimento."
+        )
+    counter = max(int(data.get("next", 0)), max((int(key) for key in data["items"] if key.isdigit()), default=0)) + 1
+    data["next"] = counter
+    row = dict(id=str(counter), owner=owner, state="creating", cat=kind, created=timestamp(),
+               reason=reason, handler=None, participants=[], history=[], priority="normal", channel=None)
+    data["items"][str(counter)] = row
+    return row
+
+
 def ticket_card(row):
+    kind = row.get("cat")
+    category = CATEGORIES.get(kind, CATEGORIES["outros"])
+    _, label = category.split(" ", 1)
+    opening = row["state"] == "open"
+    status = {"open": "Em atendimento" if row.get("handler") else "Aguardando a staff",
+              "closed": "Encerrado", "closing": "Encerrando"}.get(row["state"], row["state"])
     card = embed_card(
-        section="Central de atendimento", title="🎫 Atendimento GBRP", protocol=protocol(row),
-        colour=0x5489D3 if row["state"] == "open" else 0x29A884,
-        description=str(row.get("reason") or row.get("motivo") or "Atendimento da comunidade.")[:1000],
+        section="Central de atendimento", title=f"🎫 CENTRAL DE ATENDIMENTO • {label.upper()}",
+        protocol=protocol(row), colour=0x239FDB if opening else 0x29A884,
+        description=(
+            f"> **Cidadão:** <@{row['owner']}>\n> **ID Discord:** `{row['owner']}`"
+            + (f"\n\n{CATEGORY_GUIDE.get(kind, CATEGORY_GUIDE['outros'])}\n"
+               "A equipe de suporte responderá por aqui." if opening else "")
+        ),
     )
-    card.add_field(name="Solicitante", value=f"<@{row['owner']}>")
-    card.add_field(name="Categoria", value=CATEGORIES.get(row.get("cat"), "Outros assuntos"))
-    card.add_field(name="Abertura", value=display_time(row.get("created")))
-    card.add_field(name="Responsável", value=f"<@{row['handler']}>" if row.get("handler") else "Aguardando")
-    card.add_field(name="Situação", value={"open": "Aberto", "closed": "Encerrado", "closing": "Encerrando"}.get(row["state"], row["state"]))
+    card.add_field(name="📄 Solicitação", value=str(row.get("reason") or row.get("motivo") or "—")[:1000], inline=False)
+    card.add_field(name="📌 Situação", value=status)
+    card.add_field(name="🛡️ Responsável", value=f"<@{row['handler']}>" if row.get("handler") else "A definir")
+    card.add_field(name="📅 Abertura", value=display_time(row.get("created")))
     if row.get("result"):
         card.add_field(name="Resultado", value=str(row["result"])[:1000], inline=False)
     return card
@@ -67,14 +113,16 @@ class PublicPanel(LoggedView):
 
 class TicketButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"t42:(?P<action>claim|close|reopen|retry):(?P<ticket>[0-9]+)",
+    template=r"t42:(?P<action>rename|claim|close|reopen|retry):(?P<ticket>[0-9]+)",
 ):
-    LABELS = {"claim": "Assumir", "close": "Encerrar", "reopen": "Reabrir", "retry": "Sincronizar"}
+    LABELS = {"rename": "Renomear ticket", "claim": "Assumir ticket", "close": "Fechar ticket",
+              "reopen": "Reabrir", "retry": "Sincronizar"}
+    ICONS = {"rename": "✏️", "claim": "🛡️", "close": "🔒", "reopen": "🔓", "retry": "🔄"}
 
     def __init__(self, action, ticket_id):
         self.action, self.ticket_id = action, ticket_id
         super().__init__(discord.ui.Button(
-            custom_id=f"t42:{action}:{ticket_id}", label=self.LABELS[action],
+            custom_id=f"t42:{action}:{ticket_id}", label=self.LABELS[action], emoji=self.ICONS[action],
             style=discord.ButtonStyle.danger if action == "close" else discord.ButtonStyle.secondary,
         ))
 
@@ -108,7 +156,7 @@ class Tickets(commands.Cog):
 
     def controls(self, row):
         view = LoggedView(timeout=None)
-        for action in (("claim", "close") if row["state"] == "open" else ("reopen", "retry")):
+        for action in (("rename", "claim", "close") if row["state"] == "open" else ("reopen", "retry")):
             view.add_item(TicketButton(action, str(row["id"])))
         return view
 
@@ -133,18 +181,7 @@ class Tickets(commands.Cog):
             raise CharacterError("A categoria privada de tickets não está configurada.")
         async with self.lock:
             owner = str(interaction.user.id)
-            def reserve(state):
-                data = tickets(state)
-                if any(str(row.get("owner")) == owner and row["state"] in {"open", "creating", "closing"}
-                       for row in data["items"].values()):
-                    raise CharacterError("Você já tem um ticket aberto.")
-                counter = max(int(data.get("next", 0)), max((int(key) for key in data["items"] if key.isdigit()), default=0)) + 1
-                data["next"] = counter
-                row = dict(id=str(counter), owner=owner, state="creating", cat=kind, created=timestamp(),
-                           reason=reason, handler=None, participants=[], history=[], priority="normal", channel=None)
-                data["items"][str(counter)] = row
-                return row
-            row = await self.store.update(reserve)
+            row = await self.store.update(lambda state: reserve_ticket(state, owner, kind, reason))
             channel = None
             try:
                 access = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True,
@@ -153,11 +190,14 @@ class Tickets(commands.Cog):
                               interaction.user: access, guild.me: access}
                 overwrites.update({role: access for role in guild.roles if role.id in TICKET_STAFF})
                 channel = await guild.create_text_channel(
-                    protocol(row).lower(), category=category, overwrites=overwrites,
+                    channel_name(kind, interaction.user.name, owner), category=category, overwrites=overwrites,
                     topic=f"{protocol(row)} • {CATEGORIES[kind]}", reason="Atendimento GBRP",
                 )
                 row.update(channel=str(channel.id), state="open")
-                message = await channel.send(embed=ticket_card(row), view=self.controls(row))
+                message = await channel.send(
+                    content=f"🔔 <@{owner}>", embed=ticket_card(row), view=self.controls(row),
+                    allowed_mentions=discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False),
+                )
                 row["panel"] = str(message.id)
                 await self.store.update(lambda state: tickets(state)["items"].update({str(row["id"]): row}))
             except Exception:
@@ -206,6 +246,24 @@ class Tickets(commands.Cog):
 
     async def action(self, interaction, ticket_id, action):
         row = await self.checked_row(interaction, ticket_id)
+        if action == "rename":
+            if row["state"] != "open":
+                raise CharacterError("O atendimento precisa estar aberto para renomear o canal.")
+
+            async def rename(i, fields):
+                async with self.lock:
+                    latest = await self.checked_row(i, ticket_id)
+                    if latest["state"] != "open":
+                        raise CharacterError("O atendimento foi encerrado.")
+                    kind = latest["cat"]
+                    new_name = channel_name(kind, fields["nome"], latest["owner"])
+                    channel = await self.channel(latest["channel"])
+                    await channel.edit(name=new_name, reason=f"GBRP • {protocol(latest)} • staff {i.user.id}")
+                await respond(i, f"Canal renomeado para `{new_name}`.")
+
+            return await interaction.response.send_modal(Form("Renomear ticket", (
+                ("nome", "Nome curto após o prefixo da categoria", 80, 1),
+            ), rename))
         if action == "close":
             if str(row["owner"]) == str(interaction.user.id) or row["state"] != "open":
                 raise CharacterError("Outro membro da staff precisa encerrar um ticket aberto.")
@@ -275,7 +333,7 @@ class Tickets(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         channel = await self.channel(SUPPORT)
         card = embed_card(section="Central de atendimento", title="🎫 Central de suporte",
-                          description="Selecione a categoria abaixo. O atendimento é privado.")
+                          description="Selecione a categoria abaixo. O atendimento é privado e cada pessoa pode abrir um ticket por categoria.")
         async with self.lock:
             message_id = tickets(await self.store.read()).get("panel")
             message = None
