@@ -7,19 +7,26 @@ import os
 import discord
 from discord.ext import commands
 
-from python_bot.cogs.discipline import Discipline
+from python_bot.cogs.announcements import Announcements
+from python_bot.cogs.casino import Casino
+from python_bot.cogs.discipline import Discipline, PENALTIES_BAN, PENALTIES_WARN
 from python_bot.cogs.documents import Documents
+from python_bot.cogs.economy import Economy
+from python_bot.cogs.panels import Panels
 from python_bot.cogs.police import Police
 from python_bot.cogs.rg import RG
 from python_bot.cogs.rg_photo import RGPhoto
 from python_bot.cogs.ssu import SSU
+from python_bot.cogs.tickets import Tickets, SUPPORT
 from python_bot.cogs.whitelist import Whitelist
 from python_bot.config import DatabaseSettings, GUILD_ID
 from python_bot.storage import MySQLStorage
+from python_bot.presentation import COMMUNITY
+from python_bot.runtime_logging import configure_logging, console_block, install_asyncio_logger, interaction_failure
 
 GUILD = discord.Object(id=GUILD_ID)
-COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents)
-log = logging.getLogger(__name__)
+COGS = (RG, RGPhoto, SSU, Whitelist, Police, Discipline, Documents, Economy, Casino, Announcements, Tickets, Panels)
+log = logging.getLogger("GBRP.Bot")
 
 
 def command_paths(command, prefix=()):
@@ -63,29 +70,35 @@ def registered_command_keys(commands):
 class GBRPCommandTree(discord.app_commands.CommandTree):
     async def on_error(self, interaction, error):
         if isinstance(error, discord.app_commands.CommandNotFound) and interaction.guild_id == GUILD_ID:
+            log.warning("[SLASH] Rota desconhecida: %s.", error)
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "Este comando ainda não está disponível na versão Python do bot.",
                     ephemeral=True,
                 )
             return
-        await super().on_error(interaction, error)
+        command = getattr(interaction.command, "qualified_name", "desconhecido")
+        await interaction_failure(interaction, error, f"/{command}")
 
 
 class GBRPBot(commands.Bot):
     def __init__(self, store: MySQLStorage):
-        intents = discord.Intents.default()
-        intents.members = True
-        intents.message_content = True
+        intents = discord.Intents(
+            guilds=True, members=True, guild_messages=True, dm_messages=True,
+            message_content=True, guild_reactions=True, dm_reactions=True,
+        )
         super().__init__(
             command_prefix=commands.when_mentioned, intents=intents,
             help_command=None, allowed_mentions=discord.AllowedMentions.none(), tree_cls=GBRPCommandTree,
         )
         self.store = store
+        self.failed_cogs = []
+        self.available_slash = 0
+        self.synced_groups = 0
 
     async def setup_hook(self):
         log.info("Inicializando GBRP. MySQL conectado.")
-        self.failed_cogs = []
+        self.failed_cogs.clear()
         for cog in COGS:
             try:
                 await self.add_cog(cog(self, self.store), guild=GUILD)
@@ -93,7 +106,7 @@ class GBRPBot(commands.Bot):
                 self.failed_cogs.append(cog.__name__)
                 log.exception("Falha ao carregar cog %s.", cog.__name__)
             else:
-                log.info("Cog carregado: %s.", cog.__name__)
+                log.info("✓ Cog carregado: %s (%s).", cog.__name__, cog.__module__)
         if not self.cogs:
             raise RuntimeError("Nenhum cog foi carregado. Confira os erros de inicialização no log.")
 
@@ -106,6 +119,7 @@ class GBRPBot(commands.Bot):
             names = ", ".join("/" + " ".join(command) for command in sorted(missing))
             log.warning("Comandos ainda sem implementação Python, preservados no Discord: %s.", names)
 
+        registered = active.copy()
         synced = 0
         for command in local:
             if command.name in protected_groups:
@@ -115,29 +129,57 @@ class GBRPBot(commands.Bot):
             except discord.HTTPException:
                 log.exception("Falha ao sincronizar /%s.", command.name)
             else:
+                registered = {path for path in registered if path[0] != command.name}
+                registered.update(command_paths(command))
                 synced += 1
-        log.info("%d comandos Python sincronizados. Grupos legados preservados.", synced)
+        self.synced_groups = synced
+        self.available_slash = len(available & registered)
+        log.info("%d grupos/comandos sincronizados, %d rotas Python registradas.", synced, self.available_slash)
 
     async def on_ready(self):
-        log.info(
-            "GBRP inicializado como %s. Cogs ativos: %s. Falhas de carregamento: %s.",
-            self.user, ", ".join(self.cogs), ", ".join(self.failed_cogs) or "nenhuma",
-        )
+        latency = self.latency
+        console_block(log, "🟢 GBRP inicializado no Discord", [
+            ("Conectado como", self.user),
+            ("Comunidade", COMMUNITY),
+            ("Servidores", len(self.guilds)),
+            ("Rotas slash online", self.available_slash),
+            ("Latência", f"{latency * 1000:.0f} ms" if latency < float("inf") else "aguardando"),
+            ("Cogs ativos", ", ".join(self.cogs)),
+            ("Falhas nos cogs", ", ".join(self.failed_cogs) or "nenhuma"),
+            ("Canais disciplinares", f"{PENALTIES_WARN} / {PENALTIES_BAN}"),
+            ("Canal de suporte", SUPPORT),
+        ])
+
+    async def on_error(self, event, *args, **kwargs):
+        log.exception("[EVENTO] Falha ao processar %s.", event)
 
 
 async def run():
+    install_asyncio_logger(asyncio.get_running_loop())
     token = os.environ.get("DISCORD_TOKEN")
     if not token:
         raise ValueError("Configure DISCORD_TOKEN nas variáveis de ambiente.")
     settings = DatabaseSettings.from_url(os.environ.get("DATABASE_URL", ""))
     async with MySQLStorage(settings) as store:
+        state = await store.read()
+        console_block(logging.getLogger("GBRP.Database"), "💾 MYSQL CONECTADO", [
+            ("Motor", f"MySQL {await store.server_version()}"),
+            ("Host / porta", f"{settings.host}:{settings.port}"),
+            ("Base de dados", settings.database),
+            ("Personagens", len(state.get("rgs", {}))),
+            ("Contas bancárias", len(state.get("economia", {}).get("contas", {}))),
+            ("Punições", len(state.get("disciplina", {}).get("registros", {}))),
+        ])
         async with GBRPBot(store) as bot:
             await bot.start(token)
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     try:
         asyncio.run(run())
-    except (ValueError, RuntimeError) as error:
-        raise SystemExit(str(error)) from None
+    except KeyboardInterrupt:
+        log.info("Encerramento solicitado.")
+    except Exception:
+        log.exception("[INICIALIZAÇÃO] O processo do bot foi encerrado por uma falha.")
+        raise SystemExit(1) from None

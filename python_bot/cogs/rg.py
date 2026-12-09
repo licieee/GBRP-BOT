@@ -14,6 +14,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID, RG_REVIEW_CHANNEL
+from ..presentation import embed_card
+from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
 from .rg_photo import CampaignError, MAX_BYTES, image_ext, owner_and_slot, rg_embed, slot_key, timestamp
 from .whitelist import VERIFIED, is_staff, respond
@@ -115,7 +117,7 @@ def form_allowed(interaction, edit):
     )
 
 
-class PersonFields(discord.ui.Modal):
+class PersonFields(LoggedModal):
     def __init__(self, cog, key, original=None):
         super().__init__(title="Seu RG (1/2)", timeout=300)
         self.cog, self.key, self.original = cog, key, original
@@ -142,7 +144,7 @@ class PersonFields(discord.ui.Modal):
         )
 
 
-class ContinueRG(discord.ui.View):
+class ContinueRG(LoggedView):
     def __init__(self, cog, key, original, values, owner):
         super().__init__(timeout=300)
         self.cog, self.key, self.original, self.values, self.owner = cog, key, original, values, owner
@@ -154,7 +156,7 @@ class ContinueRG(discord.ui.View):
         await interaction.response.send_modal(PhotoFields(self.cog, self.key, self.original, self.values))
 
 
-class PhotoFields(discord.ui.Modal):
+class PhotoFields(LoggedModal):
     def __init__(self, cog, key, original, values):
         super().__init__(title="Seu RG (2/2)", timeout=300)
         self.cog, self.key, self.original, self.values = cog, key, original, values
@@ -192,7 +194,7 @@ class PhotoFields(discord.ui.Modal):
             await respond(interaction, str(error))
 
 
-class RGPanel(discord.ui.View):
+class RGPanel(LoggedView):
     def __init__(self, cog):
         super().__init__(timeout=None)
         self.cog = cog
@@ -202,7 +204,7 @@ class RGPanel(discord.ui.View):
         if not form_allowed(interaction, False):
             return await respond(interaction, "Você precisa estar na whitelist para fazer um RG.")
         data = await self.cog.store.read()
-        view = discord.ui.View(timeout=300)
+        view = LoggedView(timeout=300)
         lines = []
         for slot in (1, 2):
             key = slot_key(interaction.user.id, slot)
@@ -216,7 +218,7 @@ class RGPanel(discord.ui.View):
         await interaction.response.send_message("\n".join(lines), view=view if view.children else None, ephemeral=True)
 
 
-class ReviewRG(discord.ui.View):
+class ReviewRG(LoggedView):
     def __init__(self, cog):
         super().__init__(timeout=None)
         self.cog = cog
@@ -236,7 +238,7 @@ class ReviewRG(discord.ui.View):
         await interaction.response.send_modal(RGDeny(self.cog, interaction.message))
 
 
-class RGDeny(discord.ui.Modal, title="Motivo da negativa"):
+class RGDeny(LoggedModal, title="Motivo da negativa"):
     reason = discord.ui.TextInput(label="Motivo", style=discord.TextStyle.paragraph, max_length=500)
 
     def __init__(self, cog, message):
@@ -277,7 +279,7 @@ class RG(commands.Cog):
         if not is_staff(interaction):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         await interaction.response.defer(ephemeral=True)
-        card = discord.Embed(title="🪪 RG | Gramado Brasil Roleplay", description=(
+        card = embed_card(section="Identidade civil", title="🪪 RG | Gramado Brasil Roleplay", description=(
             "Cidadãos aprovados na whitelist podem cadastrar até dois personagens. "
             "Preencha as duas etapas, envie a foto e aguarde a staff. Use apenas dados do RP."
         ))
@@ -318,7 +320,7 @@ class RG(commands.Cog):
                 }))
             except Exception:
                 if message:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await message.delete()
                 await self.store.remove_attachment(photo_id)
                 raise
@@ -341,7 +343,7 @@ class RG(commands.Cog):
             if reason is None:
                 content = await self.store.read_attachment(request["fotoAnexo"]) if request.get("fotoAnexo") else None
                 if not content and message.attachments:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         content = await message.attachments[0].read()
                 if not content:
                     return await respond(interaction, "Foto indisponível. Negue o pedido para permitir novo envio.")
@@ -368,7 +370,7 @@ class RG(commands.Cog):
                 try:
                     await self.store.update(approve)
                 except Exception:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await published.delete()
                     raise
             else:
@@ -376,9 +378,9 @@ class RG(commands.Cog):
                 if request.get("fotoAnexo"):
                     await self.store.remove_attachment(request["fotoAnexo"])
         text = "RG aprovado." if reason is None else f"RG negado. Motivo: {reason}"
-        with suppress(discord.HTTPException):
+        with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             await message.edit(content=text, view=None)
-        with suppress(discord.HTTPException):
+        with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             owner, _ = owner_and_slot(key)
             member = await self.bot.fetch_user(owner)
             await member.send(text)
@@ -442,7 +444,7 @@ class RG(commands.Cog):
                 await self.store.update(persist)
             except Exception:
                 if edited:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await message.edit(embeds=old_embeds, **(
                             {"attachments": [old_attachment] if old_attachment else []} if photo else {}
                         ))
@@ -530,7 +532,8 @@ class RG(commands.Cog):
         try:
             key = choose_slot(records, pessoa.id, personagem)
         except CharacterError:
-            card = discord.Embed(
+            card = embed_card(
+                section="Identidade civil",
                 title="🪪 Registros do cidadão",
                 description=f"Jogador: <@{pessoa.id}>\nUse /rg com a opção personagem para ver a ficha e a foto.",
             )
@@ -580,7 +583,7 @@ class RG(commands.Cog):
                 _, status = await locate_publication(self.bot, record)
             if status != "ok":
                 issues[status].append(mention_character(key))
-        card = discord.Embed(title=f"Verificação de RG — página {page}/{count}")
+        card = embed_card(section="Identidade civil", title=f"Verificação de RG — página {page}/{count}")
         for status in ("processando", "ausente", "inacessível", "sem referência"):
             rows = issues[status]
             value = ", ".join(rows) or "Nenhum"

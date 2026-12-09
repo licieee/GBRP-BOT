@@ -2,7 +2,6 @@ import asyncio
 import io
 import logging
 import time
-from contextlib import suppress
 from uuid import uuid4
 
 import discord
@@ -10,6 +9,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, RG_DEADLINE, RG_REVIEW_CHANNEL, RG_REVIEW_ROLE
+from ..presentation import embed_card
+from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
 
 log = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ def image_ext(data: bytes) -> str:
 
 def rg_embed(record, key, title):
     owner, slot = owner_and_slot(key)
-    embed = discord.Embed(title=title, colour=0x008080)
+    embed = embed_card(section="Identidade civil", title=title, colour=0x008080)
     for field, value in (
         ("Nome completo", record.get("nome") or "?"),
         ("Nº do RG", record["numero"]),
@@ -81,7 +82,7 @@ def rg_embed(record, key, title):
     return embed
 
 
-class ReviewReason(discord.ui.Modal):
+class ReviewReason(LoggedModal):
     motivo = discord.ui.TextInput(
         label="Motivo da decisão", style=discord.TextStyle.paragraph, max_length=500
     )
@@ -238,7 +239,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             channel = interaction.guild.get_channel(RG_REVIEW_CHANNEL)
             if not channel or channel.permissions_for(interaction.guild.default_role).view_channel:
                 raise CampaignError("O canal de revisão de RG precisa estar disponível e ser privado.")
-            view = discord.ui.View(timeout=None)
+            view = LoggedView(timeout=None)
             for action in ("aprovar", "negar"):
                 view.add_item(ReviewButton(action, key, request_id))
             embed = rg_embed(state["rgs"][key], key, "Atualização de foto do RG")
@@ -265,7 +266,7 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             except Exception:
                 await self.remove_attachment(photo_id)
                 if message:
-                    with suppress(discord.HTTPException):
+                    with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
                         await message.delete()
                 raise
             await self.respond(interaction, f"Foto enviada. A aprovação precisa ocorrer até {DEADLINE_TEXT}.")
@@ -303,13 +304,13 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             old = await self.store.update(save_decision)
             await self.remove_attachment(old)
         decision = "aprovada" if approve else "declinada"
-        with suppress(discord.HTTPException):
+        with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             await message.edit(
                 content=f"Foto {decision} por {interaction.user.mention}. Motivo: {reason}",
                 view=None, allowed_mentions=discord.AllowedMentions.none(),
             )
         owner, slot = owner_and_slot(key)
-        with suppress(discord.HTTPException):
+        with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             member = await self.bot.fetch_user(owner)
             await member.send(f"A foto do personagem {slot} foi {decision}. Motivo: {reason}")
         await self.respond(interaction, f"Foto {decision}. Decisão registrada no banco.")

@@ -16,21 +16,24 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             ("funcional",), ("rg",), ("rg-editar",), ("rg-apagar",), ("rg-verificar",), ("painel-rg",), ("historico",),
             ("policial", "consultar"), ("policial", "editar"), ("policial", "excluir"),
             ("policial", "procurados"), ("policial", "registrar"), ("policial", "sincronizar"),
+            ("banco", "consultar"), ("cassino",), ("comunicado", "criar"), ("empresa", "banco"),
+            ("faccao", "consultar"), ("policial", "financeiro"),
+            ("judicial", "bloquear-conta"), ("judicial", "desbloquear-conta"), ("judicial", "processos"),
+            ("painel", "adm"), ("painel", "banco", "staff"), ("painel", "documentos"),
+            ("painel", "punicao"), ("painel", "ticket"),
         })
         sub = SimpleNamespace(name="ticket", type=discord.AppCommandOptionType.subcommand, options=[])
         panel = SimpleNamespace(name="painel", type=discord.AppCommandType.chat_input, options=[sub])
         self.assertEqual(registered_command_keys([panel]), {("painel", "ticket")})
 
     async def test_startup_preserves_legacy_commands_and_mixed_groups(self):
-        legacy = SimpleNamespace(name="banco", type=discord.AppCommandType.chat_input, options=[])
-        sub = SimpleNamespace(name="ticket", type=discord.AppCommandOptionType.subcommand, options=[])
+        legacy = SimpleNamespace(name="legado", type=discord.AppCommandType.chat_input, options=[])
+        sub = SimpleNamespace(name="pendente", type=discord.AppCommandOptionType.subcommand, options=[])
         panel = SimpleNamespace(name="painel", type=discord.AppCommandType.chat_input, options=[sub])
-        await self.check_startup([legacy, panel], {"atualizar", "ssu", "votacao", "historico", "policial", "funcional",
-                                                   "rg", "painel-rg", "rg-editar", "rg-apagar", "rg-verificar"})
+        await self.check_startup([legacy, panel], {path[0] for path in python_command_keys()} - {"painel"})
 
     async def test_startup_loads_and_syncs_python_cogs(self):
-        await self.check_startup([], {"atualizar", "ssu", "votacao", "painel", "historico", "policial", "funcional",
-                                      "rg", "painel-rg", "rg-editar", "rg-apagar", "rg-verificar"})
+        await self.check_startup([], {path[0] for path in python_command_keys()})
 
     async def test_unported_command_gets_ephemeral_reply(self):
         bot = GBRPBot(None)
@@ -49,7 +52,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(bot.tree, "fetch_commands", AsyncMock(return_value=[])), patch.object(
                 bot.http, "upsert_guild_command", AsyncMock()
             ) as upsert, patch.object(Police, "cog_load", AsyncMock(side_effect=RuntimeError("falha de teste"))):
-                with self.assertLogs("main", level="INFO") as captured:
+                with self.assertLogs("GBRP.Bot", level="INFO") as captured:
                     await bot.setup_hook()
                     await bot.on_ready()
                 self.assertIn("Falha ao carregar cog Police", "\n".join(captured.output))

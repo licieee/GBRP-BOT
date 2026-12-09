@@ -9,6 +9,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID
+from ..presentation import embed_card
+from ..runtime_logging import LoggedView
 from ..storage import MySQLStorage
 from .rg import GUILD, SLOTS
 from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
@@ -146,7 +148,7 @@ def format_date(value):
     return datetime.fromtimestamp(value / 1000, ZONE).strftime("%d/%m/%Y") if value else "—"
 
 
-class BindingView(discord.ui.View):
+class BindingView(LoggedView):
     def __init__(self, cog, owner, codes, profiles):
         super().__init__(timeout=300)
         self.cog, self.owner = cog, owner
@@ -216,7 +218,7 @@ class Documents(commands.Cog):
         profiles = valid_profiles(data, owner)
         person = data.get("v41Institucional", {}).get(str(owner), {})
         pending = [code for code in person.get("codigos", []) if code not in person.get("escolhas", {})]
-        card = discord.Embed(title="🪪 Identidade funcional", description=f"Titular: <@{owner}>")
+        card = embed_card(section="Registro institucional", title="🪪 Identidade funcional", description=f"Titular: <@{owner}>")
         if not profiles or personagem is not None and slot_key(owner, personagem) not in profiles:
             card.add_field(name="RG", value="Nenhum RG aprovado para esta consulta.", inline=False)
         for key, rg in profiles.items():
@@ -248,3 +250,142 @@ class Documents(commands.Cog):
                            inline=False)
         view = BindingView(self, owner, pending, profiles) if pending and profiles and owner == interaction.user.id else None
         await interaction.edit_original_response(embed=card, view=view)
+
+    async def dashboard(self, interaction):
+        from .announcements import ADMIN_ROLES
+        from .economy import ECON_ADMIN, PF, OwnedView, in_roles
+        from .whitelist import respond
+        admin = in_roles(interaction, ADMIN_ROLES | ECON_ADMIN)
+        if not admin and not in_roles(interaction, {PF}):
+            return await respond(interaction, "Sem autorização para administrar documentos.")
+        rows = (await self.store.read()).get("documentos", {})
+        card = embed_card(section="Registro institucional", title="🪪 Central de documentos",
+                          description="Documentos exclusivamente do RP. Identidades funcionais são emitidas pelo vínculo institucional.")
+        for kind, label in (("funcional", "Identidades funcionais"), ("porte", "Portes RP")):
+            if admin or kind == "porte":
+                card.add_field(name=label, value=str(sum(
+                    item.get("tipo") == kind and document_status(item) == "ativo" for item in rows.values()
+                )))
+        view = OwnedView(interaction.user.id)
+        for label, callback in (("Emitir porte", self.open_issue_form), ("Gerenciar documento", self.open_manage_form)):
+            button = discord.ui.Button(label=label)
+            button.callback = callback
+            view.add_item(button)
+        await interaction.response.send_message(embed=card, view=view, ephemeral=True)
+
+    async def open_issue_form(self, interaction):
+        from .announcements import ADMIN_ROLES
+        from .economy import ECON_ADMIN, PF, Form, in_roles
+        from .rg import CharacterError
+        if not in_roles(interaction, ADMIN_ROLES | ECON_ADMIN | {PF}):
+            from .whitelist import respond
+            return await respond(interaction, "Sem autorização para emitir porte de RP.")
+
+        async def issue(i, fields):
+            if not in_roles(i, ADMIN_ROLES | ECON_ADMIN | {PF}):
+                raise CharacterError("Sem autorização para emitir porte de RP.")
+            raw = fields["titular"].split()
+            if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in {"1", "2"}:
+                raise CharacterError("Informe o ID do Discord seguido do número do personagem.")
+            days = int(fields["dias"]) if fields["dias"].isdigit() else 0
+            if not 1 <= days <= 3650:
+                raise CharacterError("Informe validade entre 1 e 3650 dias.")
+            owner = int(raw[0])
+            key = slot_key(owner, int(raw[1]))
+            def add(data):
+                rg = data["rgs"].get(key)
+                if not eligible(rg):
+                    raise CharacterError("O personagem precisa de um RG aprovado.")
+                docs = data.setdefault("documentos", {})
+                if any(str(doc.get("uid")) == key and doc.get("rg") == rg["numero"] and doc.get("tipo") == "porte"
+                       and document_status(doc) in {"ativo", "suspenso"} for doc in docs.values()):
+                    raise CharacterError("Já existe porte vigente para esse RG.")
+                code = "PORTE-" + uuid4().hex[:10].upper()
+                now = timestamp()
+                row = dict(id=code, tipo="porte", uid=key, rg=rg["numero"], nome=rg["nome"], em=now,
+                           validade=now + days * 86_400_000, status="ativo", emissor=str(i.user.id),
+                           motivo=fields["motivo"], historico=[])
+                add_event(row, "emissão", fields["motivo"])
+                row["historico"][-1]["autor"] = str(i.user.id)
+                docs[code] = row
+                return row
+            row = await self.store.update(add)
+            await self.audit_change(i, row, "Emissão de porte RP")
+            await i.edit_original_response(embed=embed_card(
+                section="Registro institucional", title="Porte RP emitido", protocol=row["id"],
+                description=f"RG: `{row['rg']}`\nValidade: {format_date(row['validade'])}",
+            ))
+        await interaction.response.send_modal(Form("Emitir porte de RP", (
+            ("titular", "ID do Discord e personagem (1 ou 2)", 30, 17),
+            ("dias", "Validade em dias", 4, 1), ("motivo", "Fundamentação RP", 250, 5),
+        ), issue))
+
+    async def open_manage_form(self, interaction):
+        from .announcements import ADMIN_ROLES
+        from .economy import ECON_ADMIN, PF, Form, in_roles
+        from .rg import CharacterError
+        if not in_roles(interaction, ADMIN_ROLES | ECON_ADMIN | {PF}):
+            from .whitelist import respond
+            return await respond(interaction, "Sem autorização para alterar documentos.")
+
+        async def manage(i, fields):
+            code = fields["codigo"].upper()
+            action = fields["acao"].lower()
+            if action not in {"suspender", "reativar", "revogar", "renovar"}:
+                raise CharacterError("Ação inválida. Use suspender, reativar, revogar ou renovar.")
+            days = int(fields["dias"]) if fields["dias"].isdigit() else 0
+            if action == "renovar" and not 1 <= days <= 3650:
+                raise CharacterError("A renovação exige de 1 a 3650 dias.")
+            def change(data):
+                row = data.get("documentos", {}).get(code)
+                if not row:
+                    raise CharacterError("Documento não encontrado.")
+                kind = row.get("tipo")
+                if (kind != "porte" and (kind != "funcional" or not row.get("v41Instituicao"))
+                    or not in_roles(i, ADMIN_ROLES | ECON_ADMIN | ({PF} if kind == "porte" else set()))):
+                    raise CharacterError("Documento histórico ou sem autorização.")
+                rg = data["rgs"].get(str(row["uid"]))
+                if not eligible(rg) or rg["numero"] != row["rg"]:
+                    raise CharacterError("RG substituído; documento preservado.")
+                current = document_status(row)
+                same = [doc for doc in data.get("documentos", {}).values()
+                        if (str(doc.get("uid")), doc.get("rg"), doc.get("tipo"), doc.get("v41Instituicao"))
+                        == (str(row["uid"]), row["rg"], kind, row.get("v41Instituicao"))
+                        and not doc.get("arquivadoEm")]
+                if any((doc.get("em") or 0) > (row.get("em") or 0) for doc in same):
+                    raise CharacterError("Este documento tem uma emissão mais recente.")
+                available_actions = ({"suspender", "revogar", "renovar"} if current == "ativo" else
+                                     {"reativar", "revogar"} if current == "suspenso" else
+                                     {"renovar", "revogar"} if current == "vencido" else set())
+                if kind == "funcional":
+                    available_actions.discard("renovar")
+                if action not in available_actions or days > 3650:
+                    raise CharacterError("Ação ou prazo indisponível para este documento.")
+                now = timestamp()
+                if action == "suspender":
+                    row.update(status="suspenso", suspensoAte=now + days*86_400_000 if days else None)
+                elif action == "reativar":
+                    row.update(status="ativo", suspensoAte=None)
+                elif action == "revogar":
+                    row.update(status="revogado", revogadoEm=now)
+                else:
+                    row.update(status="ativo", validade=now + days*86_400_000)
+                add_event(row, action, fields["motivo"])
+                row["historico"][-1]["autor"] = str(i.user.id)
+                return row
+            row = await self.store.update(change, backup="documentos")
+            await self.audit_change(i, row, action)
+            await i.edit_original_response(embed=embed_card(
+                section="Registro institucional", title="Documento atualizado", protocol=row["id"],
+                description=f"Situação: **{NAMES.get(document_status(row), 'Indisponível')}**",
+            ))
+        await interaction.response.send_modal(Form("Gerenciar documento", (
+            ("codigo", "ID do documento", 40, 1), ("acao", "Suspender, reativar, revogar ou renovar", 15, 1),
+            ("dias", "Dias (0 para suspensão sem prazo)", 4, 1), ("motivo", "Justificativa", 250, 5),
+        ), manage))
+
+    async def audit_change(self, interaction, row, action):
+        from .runtime_logging import LOG
+        LOG.info("[DOCUMENTOS] %s | protocolo=%s | autor=%s", action, row["id"], interaction.user.id)
+        if police := self.bot.get_cog("Police"):
+            await police.audit(interaction, f"Documento RP • {action}", {"uid": row["uid"], "id": row["id"]})

@@ -10,6 +10,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID
+from ..presentation import embed_card
+from ..runtime_logging import LoggedModal, LoggedView
 from ..storage import MySQLStorage
 from .rg import CharacterError, SLOTS, choose_slot, mention_character
 from .rg_photo import eligible
@@ -69,7 +71,7 @@ def fine_cents(value):
 
 
 def public_embed(record, rg):
-    card = discord.Embed(title=f"📑 {TYPES[record['tipo']]} • RP", colour=0x008080)
+    card = embed_card(section="Registro policial", title=f"📑 {TYPES[record['tipo']]} • RP", colour=0x008080)
     for name, text in (
         ("Cidadão", rg.get("nome")), ("Nº do RG", record["rg_numero"]), ("Código", record["id"]),
         ("Situação", str(record["situacao"]).upper()), ("Descrição", record.get("descricao")),
@@ -83,7 +85,7 @@ def public_embed(record, rg):
     return card.set_footer(text=f"Gramado RP • {record['id']} • registro de personagem")
 
 
-class PoliceModal(discord.ui.Modal):
+class PoliceModal(LoggedModal):
     def __init__(self, cog, key, number, kind, existing=None):
         super().__init__(title=f"{'Editar' if existing else 'Registrar'} {TYPES[kind]}"[:45], timeout=300)
         self.cog, self.key, self.number, self.kind, self.existing = cog, key, number, kind, existing
@@ -155,7 +157,7 @@ class PoliceModal(discord.ui.Modal):
         await interaction.edit_original_response(content=f"Registro salvo como **{row['id']}**.{note}")
 
 
-class PoliceDelete(discord.ui.View):
+class PoliceDelete(LoggedView):
     def __init__(self, cog, user_id, record):
         super().__init__(timeout=180)
         self.cog, self.user_id, self.record = cog, user_id, record
@@ -248,7 +250,7 @@ class Police(commands.Cog):
             f"Responsável: {r.get('autor_id') or '—'}"
             for r in rows
         )
-        card = discord.Embed(title="🚓 Histórico policial", description=(
+        card = embed_card(section="Registro policial", title="🚓 Histórico policial", description=(
             f"{mention_character(key)} • {rg.get('nome', '—')}\n"
             f"RG: `{rg['numero']}` • CPF RP: `{rg.get('cpf') or 'RG antigo'}`\n"
             f"Total de registros: {len(rows)}"
@@ -275,6 +277,14 @@ class Police(commands.Cog):
         await interaction.edit_original_response(content=f"🚨 {len(rows)} registro(s) ativo(s).", attachments=[
             discord.File(io.BytesIO("\n".join(rows).encode()), filename="procurados_rp.txt"),
         ])
+
+    @policial.command(name="financeiro", description="Comunicados e extratos autorizados PC/PF")
+    async def financial(self, interaction: discord.Interaction):
+        cog = self.bot.get_cog("Economy")
+        if not cog:
+            log.error("Inteligência financeira indisponível: cog Economy não carregado.")
+            return await interaction.response.send_message("Central financeira indisponível.", ephemeral=True)
+        await cog.police_panel(interaction)
 
     @policial.command(name="registrar", description="Registra ocorrência policial")
     @app_commands.choices(personagem=SLOTS, tipo=[app_commands.Choice(name=name, value=kind) for kind, name in TYPES.items()])
@@ -393,7 +403,7 @@ class Police(commands.Cog):
             log.error("Auditoria policial não enviada: canal visível a @everyone.")
             return
         for entry in queued:
-            card = discord.Embed(title=f"🚓 Auditoria policial • {entry.get('status', 'Concluído')}", description=(
+            card = embed_card(section="Registro policial", title=f"🚓 Auditoria policial • {entry.get('status', 'Concluído')}", description=(
                 f"**Ação:** {entry.get('acao')}\n**Policial:** <@{entry.get('autor_id')}>\n"
                 f"**Registro:** {entry.get('codigo') or '—'}\n**Alvo:** {entry.get('alvo_id') or '—'}\n"
                 f"**Detalhes:** {entry.get('detalhes') or '—'}"
