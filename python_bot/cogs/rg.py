@@ -14,10 +14,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID, RG_REVIEW_CHANNEL
-from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
-from .rg_photo import CampaignError, MAX_BYTES, image_ext, owner_and_slot, rg_embed, slot_key, timestamp
+from .rg_photo import CampaignError, MAX_BYTES, image_ext, owner_and_slot, rg_card, slot_key, timestamp
+from .rg_views import NO_PINGS, RGCard, detail, edit_card, message_photo, rg_staff
 from .whitelist import VERIFIED, is_staff, respond
 
 log = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ def unique_number(data):
 
 def form_allowed(interaction, edit):
     if edit:
-        return is_staff(interaction)
+        return rg_staff(interaction)
     return (
         interaction.guild_id == GUILD_ID and isinstance(interaction.user, discord.Member)
         and interaction.user.get_role(VERIFIED) is not None
@@ -204,8 +204,8 @@ class RGPanel(LoggedView):
         if not form_allowed(interaction, False):
             return await respond(interaction, "Você precisa estar na whitelist para fazer um RG.")
         data = await self.cog.store.read()
-        view = LoggedView(timeout=300)
-        lines = []
+        view = RGCard("🪪 Escolha o personagem", timeout=300)
+        lines, buttons = [], []
         for slot in (1, 2):
             key = slot_key(interaction.user.id, slot)
             pending = data.get("rg_pendentes", {}).get(key)
@@ -214,8 +214,11 @@ class RGPanel(LoggedView):
             if state == "Disponível":
                 button = discord.ui.Button(label=f"Fazer RG {slot}", style=discord.ButtonStyle.primary)
                 button.callback = self.cog.start_slot(interaction.user.id, key)
-                view.add_item(button)
-        await interaction.response.send_message("\n".join(lines), view=view if view.children else None, ephemeral=True)
+                buttons.append(button)
+        view.body("\n".join(lines))
+        if buttons:
+            view.controls(*buttons)
+        await interaction.response.send_message(view=view, ephemeral=True, allowed_mentions=NO_PINGS)
 
 
 class ReviewRG(LoggedView):
@@ -224,7 +227,7 @@ class ReviewRG(LoggedView):
         self.cog = cog
 
     async def interaction_check(self, interaction):
-        if is_staff(interaction) and interaction.channel_id == RG_REVIEW_CHANNEL:
+        if rg_staff(interaction) and interaction.channel_id == RG_REVIEW_CHANNEL:
             return True
         await respond(interaction, "Análise de RG restrita à staff no canal de revisão.")
         return False
@@ -276,25 +279,27 @@ class RG(commands.Cog):
     @app_commands.command(name="painel-rg", description="Envia painel de RG (staff)")
     @app_commands.describe(banner="Imagem opcional")
     async def panel(self, interaction: discord.Interaction, banner: discord.Attachment | None = None):
-        if not is_staff(interaction):
+        if not rg_staff(interaction):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         await interaction.response.defer(ephemeral=True)
-        card = embed_card(section="Identidade civil", title="🪪 RG | Gramado Brasil Roleplay", description=(
-            "Cidadãos aprovados na whitelist podem cadastrar até dois personagens. "
-            "Preencha as duas etapas, envie a foto e aguarde a staff. Use apenas dados do RP."
-        ))
+        card = RGCard("🪪 RG | Gramado Brasil Roleplay")
+        card.body("### Cadastre seu personagem\nCidadãos aprovados na whitelist podem cadastrar até dois personagens. "
+                  "Preencha as duas etapas, envie a foto e aguarde a revisão. Use apenas dados do RP.")
         files = []
         if banner:
             if not 0 < banner.size <= MAX_BYTES:
                 return await respond(interaction, "O banner deve ter até 8 MB.")
             content = await banner.read()
+            if len(content) != banner.size:
+                return await respond(interaction, "O banner chegou incompleto.")
             try:
                 name = "banner" + image_ext(content)
             except CampaignError as error:
                 return await respond(interaction, str(error))
-            card.set_image(url=f"attachment://{name}")
+            card.image(f"attachment://{name}")
             files.append(discord.File(io.BytesIO(content), name))
-        await interaction.channel.send(embed=card, files=files, view=self.panel_view)
+        card.legacy_controls(self.panel_view)
+        await interaction.channel.send(files=files, view=card, allowed_mentions=NO_PINGS)
         await respond(interaction, "Painel de RG enviado.")
 
     async def new_request(self, key, details, photo, filename):
@@ -308,12 +313,12 @@ class RG(commands.Cog):
             if channel.permissions_for(channel.guild.default_role).view_channel:
                 raise CharacterError("O canal de análise precisa ser privado.")
             await self.store.save_attachment(photo_id, photo)
-            card = rg_embed({**details, "numero": "Em análise"}, key, "Novo pedido de RG")
-            card.set_footer(text=f"ID: {key}").set_image(url=f"attachment://{filename}")
+            card = rg_card({**details, "numero": "Em análise"}, key, "Novo pedido de RG", image=f"attachment://{filename}")
+            card.legacy_controls(self.review_view)
             message = None
             try:
                 message = await channel.send(
-                    embed=card, files=[discord.File(io.BytesIO(photo), filename)], view=self.review_view,
+                    files=[discord.File(io.BytesIO(photo), filename)], view=card, allowed_mentions=NO_PINGS,
                 )
                 await self.store.update(lambda data: data.setdefault("rg_pendentes", {}).update({
                     key: {"msg_id": str(message.id), "dados": details, "foto": filename, "fotoAnexo": photo_id}
@@ -326,7 +331,7 @@ class RG(commands.Cog):
                 raise
 
     async def decide(self, interaction, message, reason=None):
-        if not is_staff(interaction) or interaction.channel_id != RG_REVIEW_CHANNEL:
+        if not rg_staff(interaction) or interaction.channel_id != RG_REVIEW_CHANNEL:
             return await respond(interaction, "Análise de RG restrita à staff no canal de revisão.")
         if reason == "":
             return await respond(interaction, "Informe o motivo.")
@@ -358,7 +363,8 @@ class RG(commands.Cog):
                 }
                 channel = await self.bot.fetch_channel(PUBLIC_CHANNEL)
                 published = await channel.send(
-                    embed=rg_embed(record, key, "🪪 Registro Geral").set_image(url=f"attachment://{filename}"),
+                    view=rg_card(record, key, "🪪 Registro Geral", image=f"attachment://{filename}"),
+                    allowed_mentions=NO_PINGS,
                     file=discord.File(io.BytesIO(content), filename),
                 )
                 record.update(canal_id=str(channel.id), msg_id=str(published.id))
@@ -379,7 +385,11 @@ class RG(commands.Cog):
                     await self.store.remove_attachment(request["fotoAnexo"])
         text = "RG aprovado." if reason is None else f"RG negado. Motivo: {reason}"
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
-            await message.edit(content=text, view=None)
+            await edit_card(message, rg_card(
+                record if reason is None else {**request["dados"], "numero": "—"}, key, "Revisão de cadastro",
+                image=message_photo(message),
+                decision=("Aprovado" if reason is None else "Negado", interaction.user.id, reason),
+            ))
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             owner, _ = owner_and_slot(key)
             member = await self.bot.fetch_user(owner)
@@ -391,7 +401,7 @@ class RG(commands.Cog):
     @app_commands.command(name="rg-editar", description="Edita RG de alguém (staff)")
     @app_commands.choices(personagem=SLOTS)
     async def edit(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        if not is_staff(interaction):
+        if not rg_staff(interaction):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         records = (await self.store.read())["rgs"]
         try:
@@ -414,25 +424,27 @@ class RG(commands.Cog):
             record = {**original, **values}
             if not record.get("cpf"):
                 record["cpf"] = unique_cpf(data)
-            card = rg_embed(record, key, "🪪 Registro Geral")
-            original_image = message.embeds[0].image.url if message.embeds else None
-            old_embeds = message.embeds
-            old_attachment = None
-            files = {}
+            original_image = message_photo(message)
+            old_attachments = list(message.attachments)
+            attachments = None
+            rollback_attachments = None
+            rollback_image = original_image
             if photo:
-                if message.attachments:
-                    attachment = message.attachments[0]
-                    old_attachment = discord.File(io.BytesIO(await attachment.read()), attachment.filename)
+                old = next((att for att in old_attachments if att.url == original_image), None)
+                retained = [att for att in old_attachments if att is not old]
+                rollback_attachments = retained.copy()
+                if old:
+                    rollback_attachments.append(discord.File(io.BytesIO(await old.read()), old.filename))
+                    rollback_image = f"attachment://{old.filename}"
                 identifier = "rg:" + str(uuid4())
                 await self.store.save_attachment(identifier, photo)
                 record.update(foto=filename, fotoAnexo=identifier)
-                card.set_image(url=f"attachment://{filename}")
-                files["attachments"] = [discord.File(io.BytesIO(photo), filename)]
-            elif original_image:
-                card.set_image(url=original_image)
+                attachments = [discord.File(io.BytesIO(photo), filename), *retained]
+            image = f"attachment://{filename}" if photo else original_image
+            card = rg_card(record, key, "🪪 Registro Geral", image=image)
             edited = False
             try:
-                await message.edit(embed=card, **files)
+                await edit_card(message, card, attachments=attachments)
                 edited = True
                 def persist(state):
                     if state["rgs"].get(key) != original:
@@ -445,15 +457,18 @@ class RG(commands.Cog):
             except Exception:
                 if edited:
                     with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
-                        await message.edit(embeds=old_embeds, **(
-                            {"attachments": [old_attachment] if old_attachment else []} if photo else {}
-                        ))
+                        await message.edit(
+                            view=rg_card(original, key, "🪪 Registro Geral", image=rollback_image),
+                            **({"attachments": rollback_attachments} if photo else {}),
+                            allowed_mentions=NO_PINGS,
+                        )
                 if photo:
                     await self.store.remove_attachment(record["fotoAnexo"])
                 raise
             finally:
-                if old_attachment:
-                    old_attachment.close()
+                for item in rollback_attachments or ():
+                    if isinstance(item, discord.File):
+                        item.close()
 
     @app_commands.guilds(GUILD)
     @app_commands.default_permissions()
@@ -532,44 +547,37 @@ class RG(commands.Cog):
         try:
             key = choose_slot(records, pessoa.id, personagem)
         except CharacterError:
-            card = embed_card(
-                section="Identidade civil",
-                title="🪪 Registros do cidadão",
-                description=f"Jogador: <@{pessoa.id}>\nUse /rg com a opção personagem para ver a ficha e a foto.",
-            )
+            card = RGCard("🪪 Registros do cidadão")
+            card.body(f"Titular <@{pessoa.id}> • Use a opção **personagem** em /rg para ver a ficha e a foto.")
             for slot in (1, 2):
                 record = records[slot_key(pessoa.id, slot)]
-                card.add_field(
-                    name=f"Personagem {slot}",
-                    value=f"{record.get('nome', '—')}\nRG: `{record.get('numero', '—')}` • {record.get('status', 'aprovado')}",
-                )
-            return await interaction.edit_original_response(embed=card)
+                card.body(f"**Personagem {slot}** • {detail(record.get('nome'))}\nRG `{detail(record.get('numero'))}`")
+            return await interaction.edit_original_response(view=card, allowed_mentions=NO_PINGS)
         record = records.get(key)
         if not record:
             return await interaction.edit_original_response(content=f"{mention_character(key)} ainda não tem RG.")
         if record.get("status") == "processando":
             return await interaction.edit_original_response(content="RG ainda em processamento.")
-        card = rg_embed(record, key, "🪪 Registro Geral")
+        image = None
         filename = record.get("foto") or ""
         files = []
         if record.get("fotoAnexo") and PHOTO.fullmatch(filename):
             photo = await self.store.read_attachment(record["fotoAnexo"])
             if photo:
-                card.set_image(url=f"attachment://{filename}")
+                image = f"attachment://{filename}"
                 files.append(discord.File(io.BytesIO(photo), filename))
         message, _ = await locate_publication(self.bot, record)
-        if message:
-            if not files and message.attachments:
-                card.set_image(url=message.attachments[0].url)
-            card.add_field(name="Mensagem do RG", value=message.jump_url)
-        await interaction.edit_original_response(embed=card, attachments=files)
+        if message and not image:
+            image = message_photo(message)
+        card = rg_card(record, key, "🪪 Registro Geral", image=image, jump_url=message.jump_url if message else None)
+        await interaction.edit_original_response(view=card, attachments=files, allowed_mentions=NO_PINGS)
 
     @app_commands.guilds(GUILD)
     @app_commands.default_permissions()
     @app_commands.command(name="rg-verificar", description="Verifica RGs incompletos ou sem publicação (staff)")
     @app_commands.describe(pagina="Página, 40 RGs por vez")
     async def verify(self, interaction: discord.Interaction, pagina: app_commands.Range[int, 1] = 1):
-        if not is_staff(interaction):
+        if not rg_staff(interaction):
             return await interaction.response.send_message("Só a staff pode usar este recurso.", ephemeral=True)
         await interaction.response.defer(ephemeral=True)
         entries = list((await self.store.read())["rgs"].items())
@@ -583,10 +591,10 @@ class RG(commands.Cog):
                 _, status = await locate_publication(self.bot, record)
             if status != "ok":
                 issues[status].append(mention_character(key))
-        card = embed_card(section="Identidade civil", title=f"Verificação de RG — página {page}/{count}")
+        card = RGCard(f"Verificação de RG • página {page}/{count}")
         for status in ("processando", "ausente", "inacessível", "sem referência"):
             rows = issues[status]
             value = ", ".join(rows) or "Nenhum"
             for start in range(0, len(value), 1000):
-                card.add_field(name=f"{status}: {len(rows)}", value=value[start:start+1000], inline=False)
-        await interaction.edit_original_response(embed=card)
+                card.body(f"**{status.capitalize()}** • {len(rows)}\n{value[start:start+1000]}")
+        await interaction.edit_original_response(view=card, allowed_mentions=NO_PINGS)

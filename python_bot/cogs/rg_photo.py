@@ -9,9 +9,9 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, RG_DEADLINE, RG_REVIEW_CHANNEL, RG_REVIEW_ROLE
-from ..presentation import embed_card
-from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
+from ..runtime_logging import LOG, LoggedModal, log_discord_failure
 from ..storage import MySQLStorage
+from .rg_views import edit_card, identity_card, message_photo, rg_staff
 
 log = logging.getLogger(__name__)
 DEADLINE_MS = int(RG_DEADLINE.timestamp() * 1000)
@@ -62,24 +62,8 @@ def image_ext(data: bytes) -> str:
     raise CampaignError("Envie uma imagem PNG, JPG, GIF ou WEBP.")
 
 
-def rg_embed(record, key, title):
-    owner, slot = owner_and_slot(key)
-    embed = embed_card(
-        section="Identidade civil", title=title, protocol=record["numero"],
-        description=f"**{discord.utils.escape_markdown(str(record.get('nome') or '—')[:120])}**"
-                    f"\n👤 <@{owner}>  •  Personagem **{slot}**",
-    )
-    for field, value in (
-        ("🪪 Nº do RG", f"`{record['numero']}`"),
-        ("🔢 CPF RP", record.get("cpf")),
-        ("📅 Nascimento", record.get("nascimento")),
-        ("Gênero", record.get("genero")),
-        ("Nacionalidade", record.get("nacionalidade")),
-        ("Estado civil", record.get("estado_civil")),
-        ("🩸 Tipo sanguíneo", record.get("sangue")),
-    ):
-        embed.add_field(name=field, value=str(value or "—")[:250])
-    return embed
+def rg_card(record, key, title, **options):
+    return identity_card(record, *owner_and_slot(key), title, **options)
 
 
 class ReviewReason(LoggedModal):
@@ -180,8 +164,9 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
     def check_staff(cls, interaction):
         if (
             interaction.guild_id != GUILD_ID or interaction.channel_id != RG_REVIEW_CHANNEL
-            or not isinstance(interaction.user, discord.Member)
-            or not any(role.id == RG_REVIEW_ROLE for role in interaction.user.roles)
+            or not (rg_staff(interaction) or any(
+                role.id == RG_REVIEW_ROLE for role in getattr(interaction.user, "roles", ())
+            ))
         ):
             raise CampaignError("Somente a staff autorizada pode analisar essas fotos.")
         cls.require_open()
@@ -239,16 +224,13 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             channel = interaction.guild.get_channel(RG_REVIEW_CHANNEL)
             if not channel or channel.permissions_for(interaction.guild.default_role).view_channel:
                 raise CampaignError("O canal de revisão de RG precisa estar disponível e ser privado.")
-            view = LoggedView(timeout=None)
-            for action in ("aprovar", "negar"):
-                view.add_item(ReviewButton(action, key, request_id))
-            embed = rg_embed(state["rgs"][key], key, "Atualização de foto do RG")
-            embed.set_image(url=f"attachment://{filename}")
+            card = rg_card(state["rgs"][key], key, "Atualização de foto do RG", image=f"attachment://{filename}")
+            card.controls(*(ReviewButton(action, key, request_id) for action in ("aprovar", "negar")))
             await self.store.save_attachment(photo_id, content)
             message = None
             try:
                 message = await channel.send(
-                    embed=embed, file=discord.File(io.BytesIO(content), filename), view=view,
+                    file=discord.File(io.BytesIO(content), filename), view=card,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
 
@@ -281,7 +263,8 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
     async def decide(self, interaction, action, key, request_id, message, reason):
         approve = action == "aprovar"
         async with self._lock:
-            pending = self.pending(await self.store.read(), key, request_id, message.id)
+            state = await self.store.read()
+            pending = self.pending(state, key, request_id, message.id)
             if approve and not await self.store.read_attachment(pending["photoId"]):
                 raise CampaignError("Foto ausente do banco. Decline o pedido para permitir novo envio.")
 
@@ -305,10 +288,10 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
             await self.remove_attachment(old)
         decision = "aprovada" if approve else "declinada"
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
-            await message.edit(
-                content=f"Foto {decision} por {interaction.user.mention}. Motivo: {reason}",
-                view=None, allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await edit_card(message, rg_card(
+                state["rgs"][key], key, "Atualização de foto do RG", image=message_photo(message),
+                decision=("Aprovado" if approve else "Negado", interaction.user.id, reason),
+            ))
         owner, slot = owner_and_slot(key)
         with log_discord_failure(LOG, "Falha em operação secundária de Identidade civil."):
             member = await self.bot.fetch_user(owner)
@@ -351,12 +334,8 @@ class RGPhoto(commands.GroupCog, group_name="atualizar", group_description="Atua
                     content = await self.store.read_attachment(entry["photoId"])
                     if not content:
                         raise CampaignError("Foto aprovada ausente do banco.")
-                    embed = rg_embed(record, key, "🪪 Registro Geral")
-                    embed.set_image(url="attachment://" + entry["filename"])
-                    await message.edit(
-                        embed=embed, attachments=[discord.File(io.BytesIO(content), entry["filename"])],
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
+                    card = rg_card(record, key, "🪪 Registro Geral", image="attachment://" + entry["filename"])
+                    await edit_card(message, card, attachments=[discord.File(io.BytesIO(content), entry["filename"])])
                 except discord.NotFound:
                     pass
 

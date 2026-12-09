@@ -114,6 +114,18 @@ Os comunicados publicados e seus banners anexados ficam no MySQL.
 O Discord limita a URL de cada botão a 512 caracteres. O campo de URL
 HTTPS do banner aceita até 1.900 caracteres.
 
+## Cartões de RG
+
+O painel de cadastro, as consultas, a revisão e as novas publicações
+de RG usam Components V2. Uma publicação antiga passa ao novo formato
+quando o RG é editado ou recebe uma foto aprovada.
+
+Os cargos de administração e moderação informados para o GBRP podem
+usar as ações de painel, edição, verificação e revisão do módulo.
+A revisão continua no canal privado configurado. A exclusão mantém
+os cargos já autorizados. Se os comandos de staff ficarem ocultos,
+confira suas permissões em **Configurações do servidor → Integrações**.
+
 ## Provas de punições
 
 Em `/painel punicao`, escolha o membro e o tipo de punição e preencha o
