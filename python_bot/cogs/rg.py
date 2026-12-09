@@ -330,7 +330,7 @@ class RG(commands.Cog):
             return await respond(interaction, "Análise de RG restrita à staff no canal de revisão.")
         if reason == "":
             return await respond(interaction, "Informe o motivo.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             data = await self.store.read()
             found = next(((key, row) for key, row in data.get("rg_pendentes", {}).items()
