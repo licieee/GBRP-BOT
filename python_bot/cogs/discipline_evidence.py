@@ -7,11 +7,12 @@ from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import aiohttp
 import discord
 
 from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedView
-from .rg_photo import MAX_BYTES
+from .discipline_files import EvidenceFile, download_evidence
 
 MAX_PROOFS = 8
 INLINE_LINK_LENGTH = 512
@@ -66,7 +67,7 @@ class EvidenceDraft:
     expires: float = field(default_factory=lambda: monotonic() + DRAFT_SECONDS)
     reviewing: bool = False
     links: list[str] = field(default_factory=list)
-    files: dict[int, tuple[str, bytes]] = field(default_factory=dict)
+    files: dict[int, EvidenceFile] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -82,10 +83,16 @@ class EvidenceInbox:
         draft = self.drafts.get(message.author.id)
         return bool(message.guild is None and draft and draft.channel == message.channel.id and self.current(draft))
 
+    def discard(self, draft):
+        if self.drafts.get(draft.owner) is draft:
+            self.drafts.pop(draft.owner)
+        for item in draft.files.values():
+            item.data.close()
+
     def expire(self):
         for draft in list(self.drafts.values()):
             if not self.current(draft) and not draft.lock.locked():
-                self.drafts.pop(draft.owner, None)
+                self.discard(draft)
 
     async def open(self, interaction, penalty, label):
         self.expire()
@@ -121,6 +128,9 @@ class EvidenceInbox:
                 reply = await self.collect(draft, message)
             except DisciplineError as error:
                 reply = str(error)
+            except OSError:
+                LOG.exception("[DISCIPLINA] Falha no armazenamento temporário da prova.")
+                reply = "Não consegui guardar o anexo agora. Tente enviá-lo novamente."
             await message.channel.send(reply, allowed_mentions=NO_MENTIONS)
 
     async def collect(self, draft, message):
@@ -137,21 +147,24 @@ class EvidenceInbox:
             raise DisciplineError("Envie um link HTTP/HTTPS ou anexe um arquivo nesta DM.")
         if existing + count > MAX_PROOFS:
             raise DisciplineError(f"Limite de {MAX_PROOFS} provas. Restam {MAX_PROOFS - existing} espaços neste rascunho.")
-        size = sum(len(data) for _, data in draft.files.values()) + sum(item.size for item in attachments.values())
-        if size > MAX_BYTES or any(item.size <= 0 for item in attachments.values()):
-            raise DisciplineError("Os anexos devem somar até 8 MB e ter conteúdo. Para arquivos maiores, envie um link.")
         incoming = {}
-        for id_, item in attachments.items():
-            try:
-                data = await item.read()
-            except discord.HTTPException as error:
-                LOG.warning("[DISCIPLINA] Anexo da DM indisponível | anexo=%s | HTTP=%s", id_, error.status)
-                raise DisciplineError("Não consegui baixar um dos anexos. Reenvie o arquivo ou use um link.") from error
-            if len(data) != item.size:
-                raise DisciplineError("Um dos anexos chegou incompleto. Reenvie a mensagem.")
-            incoming[id_] = safe_filename(item.filename), data
-        if not self.current(draft):
-            raise DisciplineError("O prazo deste rascunho terminou. Inicie outra punição pelo painel.")
+        try:
+            if attachments:
+                timeout = aiohttp.ClientTimeout(total=DRAFT_SECONDS, sock_connect=20, sock_read=45)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    for id_, item in attachments.items():
+                        received = await download_evidence(session, item, safe_filename(item.filename))
+                        if received is None:
+                            LOG.warning("[DISCIPLINA] Prova indisponível na DM | responsável=%s | anexo=%s",
+                                        draft.owner, id_)
+                            raise DisciplineError("Não consegui baixar um dos anexos. Reenvie o arquivo na DM.")
+                        incoming[id_] = received
+            if not self.current(draft):
+                raise DisciplineError("O prazo deste rascunho terminou. Inicie outra punição pelo painel.")
+        except BaseException:
+            for item in incoming.values():
+                item.data.close()
+            raise
         draft.links.extend(links)
         draft.files.update(incoming)
         return (f"📎 Provas recebidas. O rascunho tem **{existing + count}/{MAX_PROOFS}**. "
@@ -173,11 +186,11 @@ class EvidenceView(LoggedView):
         penalty = draft.penalty
         if self.reviewing:
             detail = f"**Arquivos:** {len(draft.files)} • **Links:** {len(draft.links)}\n"
-            detail += "\n".join(f"• `{display_filename(name)}`" for name, _ in draft.files.values())
+            detail += "\n".join(f"• `{display_filename(item.name)}`" for item in draft.files.values())
         else:
             detail = (
                 "Envie links, fotos, vídeos, áudios ou documentos nesta conversa. Pode enviar em várias mensagens.\n\n"
-                f"Até **{MAX_PROOFS} provas** e **8 MB de anexos no total**. Para arquivos maiores, envie um link.\n"
+                f"Até **{MAX_PROOFS} provas**, nos tamanhos de arquivo aceitos pelo Discord.\n"
                 "Você tem **10 minutos** para revisar e confirmar."
             )
         terms = []
@@ -234,7 +247,7 @@ class EvidenceView(LoggedView):
                 )
             except DisciplineError as error:
                 return await interaction.followup.send(str(error))
-            self.inbox.drafts.pop(draft.owner, None)
+            self.inbox.discard(draft)
             self.stop()
         await interaction.edit_original_response(
             embed=embed_card(section="Registro disciplinar", title="📋 Resultado do registro", protocol=row["id"],
@@ -253,7 +266,7 @@ class EvidenceView(LoggedView):
         async with draft.lock:
             if self.is_finished() or not self.inbox.current(draft):
                 return await interaction.followup.send("Esta coleta de provas está indisponível.")
-            self.inbox.drafts.pop(draft.owner)
+            self.inbox.discard(draft)
             self.stop()
         await interaction.edit_original_response(embed=embed_card(
             section="Registro disciplinar", title="Coleta cancelada", description="O rascunho foi descartado."

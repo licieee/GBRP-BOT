@@ -1,6 +1,8 @@
 import asyncio
 import io
 import re
+from contextlib import ExitStack, asynccontextmanager
+from tempfile import TemporaryFile
 
 import discord
 from discord import app_commands
@@ -92,7 +94,9 @@ class HistoryView(LoggedView):
             return await respond(interaction, "Registro indisponível.")
         member = interaction.guild.get_member(int(record["alvo"]))
         embed = punishment_card(record, member.display_avatar.url if member else None)
-        await interaction.edit_original_response(embed=embed, attachments=await self.cog.proofs(record))
+        downloads = EvidenceDownloads(self.cog, self.viewer, record) if record.get("evidenciasTamanhos") else None
+        async with self.cog.proofs(record, upload_budget(interaction)) as files:
+            await interaction.edit_original_response(embed=embed, attachments=files, view=downloads)
 
     @discord.ui.button(label="Anterior", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction, _):
@@ -101,6 +105,77 @@ class HistoryView(LoggedView):
     @discord.ui.button(label="Próxima", style=discord.ButtonStyle.secondary)
     async def next(self, interaction, _):
         await self.cog.render(interaction, self.person, self.page + 1, update=True)
+
+
+def upload_budget(destination):
+    # Leave room for multipart overhead under Discord's 25 MiB request limit.
+    return min(destination.filesize_limit, 24 * 1024 * 1024)
+
+
+class EvidenceDownloads(LoggedView):
+    def __init__(self, cog, viewer, row, *, name=None, part=0, budget=None):
+        super().__init__(timeout=300)
+        self.cog, self.viewer, self.row = cog, viewer, row
+        if name is None:
+            select = discord.ui.Select(placeholder="Baixar prova do MySQL", options=[
+                discord.SelectOption(label=display_filename(key), value=key)
+                for key in row["evidenciasTamanhos"]
+            ])
+
+            async def choose(i):
+                await self.send_part(i, select.values[0], 0)
+
+            select.callback = choose
+            self.add_item(select)
+        else:
+            for label, target in (("Parte anterior", part - 1), ("Próxima parte", part + 1)):
+                disabled = target < 0 or target * budget >= row["evidenciasTamanhos"][name]
+                button = discord.ui.Button(label=label, disabled=disabled)
+
+                async def download(i, target=target):
+                    await self.send_part(i, name, target, budget=budget)
+
+                button.callback = download
+                self.add_item(button)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.viewer and management_access(interaction):
+            return True
+        await interaction.response.send_message("Acesso às provas restrito à staff autorizada.", ephemeral=True)
+        return False
+
+    async def send_part(self, interaction, name, part, *, budget=None):
+        size = self.row["evidenciasTamanhos"].get(name)
+        current_budget = upload_budget(interaction)
+        if budget and budget > current_budget:
+            return await interaction.response.send_message(
+                "O limite de upload do servidor mudou. Selecione a prova novamente para baixar as partes.",
+                ephemeral=True,
+            )
+        budget = budget or current_budget
+        if not size or part < 0 or part * budget >= size:
+            return await interaction.response.send_message("Parte indisponível.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        start, end = part * budget, min((part + 1) * budget, size)
+        total = (size + budget - 1) // budget
+        filename = display_filename(name)
+        with ExitStack() as stack:
+            stream = stack.enter_context(TemporaryFile())
+            if not await self.cog.store.copy_attachment_range("prova:" + name, stream, start, end):
+                LOG.error("[DISCIPLINA] Trecho da prova ausente | registro=%s | arquivo=%s", self.row["id"], name)
+                return await respond(interaction, "Esta prova está indisponível no banco.")
+            stream.seek(0)
+            view, content, upload_name = None, None, filename
+            if total > 1:
+                view = EvidenceDownloads(self.cog, self.viewer, self.row, name=name, part=part, budget=budget)
+                content = (
+                    f"`{filename}` • Parte {part + 1}/{total}\n"
+                    "Baixe todas as partes. Para recuperar o arquivo original, junte-as em modo binário na ordem numérica."
+                )
+                upload_name = f"{filename}.parte-{part + 1:04}"
+            file = discord.File(stream, upload_name)
+            stack.callback(file.close)
+            await interaction.edit_original_response(content=content, view=view, attachments=[file])
 
 
 class Discipline(commands.Cog):
@@ -115,7 +190,9 @@ class Discipline(commands.Cog):
 
     def cog_unload(self):
         self.reconcile.cancel()
-        self.evidence.drafts.clear()
+        for draft in list(self.evidence.drafts.values()):
+            if not draft.lock.locked():
+                self.evidence.discard(draft)
 
     async def render(self, interaction, owner, page, update=False):
         rows, old = visible_history(await self.store.read(), owner)
@@ -186,8 +263,9 @@ class Discipline(commands.Cog):
         if not evidence_files and not evidence_links:
             raise DisciplineError("Envie pelo menos uma prova antes de confirmar.")
 
-        locations = [*evidence_links, *(f"arquivo:{name}" for name, _ in evidence_files)]
-        attachments = {f"prova:{name}": content for name, content in evidence_files}
+        locations = [*evidence_links, *(f"arquivo:{item.name}" for item in evidence_files)]
+        attachments = {f"prova:{item.name}": item.data for item in evidence_files}
+        evidence_sizes = {item.name: item.size for item in evidence_files}
 
         async with self.lock:
             try:
@@ -234,7 +312,7 @@ class Discipline(commands.Cog):
                 now = timestamp()
                 row = dict(
                     **expected, id=code, responsavel=str(owner), cargo=moderator.top_role.name,
-                    criadoEm=now, evidencias=locations,
+                    criadoEm=now, evidencias=locations, evidenciasTamanhos=evidence_sizes,
                     prazoEm=now + expected["duracaoMs"] if expected["duracaoMs"] else None,
                     estado="preparando" if expected["tipo"] == "suspensao" else "ativa",
                     guild=str(GUILD_ID), autor=str(owner), mensagemPublica=None, revogada=False, arquivada=False,
@@ -301,8 +379,8 @@ class Discipline(commands.Cog):
                 await message.edit(embed=card)
                 await self.remember_publication(row["id"], channel.id, message.id)
                 return
-        files = await self.proofs(row)
-        message = await channel.send(embed=card, files=files)
+        async with self.proofs(row, upload_budget(guild)) as files:
+            message = await channel.send(embed=card, files=files, allowed_mentions=discord.AllowedMentions.none())
         await self.remember_publication(row["id"], channel.id, message.id)
 
     async def remember_publication(self, record, channel, message):
@@ -310,20 +388,42 @@ class Discipline(commands.Cog):
             canalPublico=str(channel), mensagemPublica=str(message),
         ))
 
-    async def proofs(self, row):
+    @asynccontextmanager
+    async def proofs(self, row, remaining):
         files, long_links = [], []
-        for evidence in (row.get("evidencias") or [])[:MAX_PROOFS]:
-            if not isinstance(evidence, str):
-                continue
-            if evidence.startswith("arquivo:"):
-                name = evidence[8:]
-                if data := await self.store.read_attachment("prova:" + name):
-                    files.append(discord.File(io.BytesIO(data), filename=display_filename(name)))
-            elif evidence.startswith(("http://", "https://")) and len(evidence) > INLINE_LINK_LENGTH:
-                long_links.append(evidence)
-        if long_links:
-            files.append(discord.File(io.BytesIO("\n".join(long_links).encode()), filename="links-das-provas.txt"))
-        return files
+        with ExitStack() as stack:
+            def attach(stream, filename):
+                file = discord.File(stream, filename=filename)
+                stack.callback(file.close)
+                files.append(file)
+
+            for evidence in (row.get("evidencias") or [])[:MAX_PROOFS]:
+                if not isinstance(evidence, str):
+                    continue
+                if evidence.startswith("arquivo:"):
+                    name = evidence[8:]
+                    key = "prova:" + name
+                    size = row.get("evidenciasTamanhos", {}).get(name)
+                    if size is not None:
+                        if not 0 < size <= remaining:
+                            continue
+                        stream = stack.enter_context(TemporaryFile())
+                        if not await self.store.copy_attachment_range(key, stream, 0, size):
+                            LOG.error("[DISCIPLINA] Prova ausente | registro=%s | arquivo=%s", row["id"], name)
+                            continue
+                        stream.seek(0)
+                        attach(stream, display_filename(name))
+                        remaining -= size
+                    else:
+                        data = await self.store.read_attachment(key)
+                        if data and len(data) <= remaining:
+                            attach(stack.enter_context(io.BytesIO(data)), display_filename(name))
+                            remaining -= len(data)
+                elif evidence.startswith(("http://", "https://")) and len(evidence) > INLINE_LINK_LENGTH:
+                    long_links.append(evidence)
+            if long_links:
+                attach(stack.enter_context(io.BytesIO("\n".join(long_links).encode())), "links-das-provas.txt")
+            yield files
 
     async def manage_form(self, interaction, action):
         if not management_access(interaction):
@@ -478,6 +578,8 @@ def punishment_card(record, avatar=None):
             else:
                 line = f"Prova {i} • Consulte o registro original."
             lines.append(line)
+        if record.get("evidenciasTamanhos"):
+            lines.append("-# A staff pode baixar os arquivos completos pelo histórico disciplinar.")
         block = ""
         name = "📎 Provas"
         for line in lines:

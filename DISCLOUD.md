@@ -141,14 +141,16 @@ confira suas permissões em **Configurações do servidor → Integrações**.
 Em `/painel punicao`, escolha o membro e o tipo de punição e preencha o
 formulário. O bot abre uma DM para receber links e anexos em uma ou mais
 mensagens. A staff tem 10 minutos para usar **Revisar provas** e
-**Confirmar e publicar**. Cada registro aceita até oito provas, com até
-8 MB de anexos no total. Para arquivos maiores, envie um link acessível
-a quem precisa consultar a prova.
+**Confirmar e publicar**. Cada registro aceita até oito provas. O envio pode
+incluir fotos, vídeos, áudios e documentos nos tamanhos que o Discord aceita na DM.
 
 O bot confere o cargo da staff ao confirmar e salva os anexos no MySQL
-junto com o registro. As provas confirmadas continuam disponíveis no
-histórico disciplinar. Se as mensagens diretas estiverem desativadas,
-habilite-as para o servidor e abra a punição novamente.
+junto com o registro. Se os arquivos excederem o limite de publicação no canal,
+a staff pode acessar a prova por **Baixar prova do MySQL** no histórico
+disciplinar. Quando um arquivo não cabe em uma resposta, o botão de download
+envia as partes numeradas em mensagens privadas. Junte as partes em modo binário,
+na ordem numérica, para recuperar o arquivo original. Se as mensagens diretas
+estiverem desativadas, habilite-as para o servidor e abra a punição novamente.
 
 ## Fechamento de tickets
 
