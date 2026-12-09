@@ -61,3 +61,17 @@ o `dados.json` original na raiz do ZIP privado do importador. Assim que
 o log indicar “Importação concluída e confirmada byte a byte no MySQL”,
 reinicie o bot. Na inicialização, ele copia o snapshot para o estado
 de execução, caso ainda não exista um estado ativo.
+
+## Fechamento de tickets
+
+A staff pode fechar pelo próprio ticket. O comando `/painel ticket`
+permite aos fundadores e ao DEV escolher qualquer ticket aberto e
+informar o motivo. Se houver permissões personalizadas para o comando
+`/painel` nas integrações do servidor, permita também o acesso ao DEV e
+ao cargo dos fundadores no Discord.
+
+A contagem de 5 segundos começa quando o aviso é enviado. O bot salva
+a transcrição no canal privado `1579370630804017212` antes de excluir o
+canal. Se o arquivamento falhar, o canal fica preservado e a fila tenta
+novamente. O histórico do ticket continua no MySQL, incluindo o motivo
+e o responsável.
