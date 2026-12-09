@@ -83,6 +83,19 @@ o log indicar “Importação concluída e confirmada byte a byte no MySQL”,
 reinicie o bot. Na inicialização, ele copia o snapshot para o estado
 de execução, caso ainda não exista um estado ativo.
 
+## Comunicados oficiais
+
+Use `/comunicado criar canal:#comunicados` e, se quiser, anexe um banner
+PNG, JPG, GIF ou WEBP de até 8 MB. O editor privado permite configurar
+título, texto, seções, divisores, botões, banner, cor e rodapé. Use
+**Pré-visualizar** para conferir a mensagem sem disparar menções. A
+publicação exige confirmação e só dispara a menção escolhida no editor.
+
+O rascunho expira após 30 minutos sem atividade ou ao reiniciar o bot.
+Os comunicados publicados e seus banners anexados ficam no MySQL.
+O Discord limita a URL de cada botão a 512 caracteres. O campo de URL
+HTTPS do banner aceita até 1.900 caracteres.
+
 ## Provas de punições
 
 Em `/painel punicao`, escolha o membro e o tipo de punição e preencha o
