@@ -1,7 +1,11 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import discord
 
 from python_bot.cogs.rg import CharacterError
-from python_bot.cogs.tickets import TicketButton, channel_name, reserve_ticket, ticket_card
+from python_bot.cogs.tickets import GUILD_ID, SUPPORT, TicketButton, Tickets, channel_name, reserve_ticket, ticket_card
 
 OWNER = "111111111111111111"
 
@@ -39,3 +43,45 @@ class TicketTests(unittest.TestCase):
         self.assertEqual(resolved.title, card.title)
         self.assertIsNotNone(card.timestamp)
         self.assertTrue(TicketButton("rename", row["id"]).item.custom_id.startswith("t42:rename:"))
+
+
+class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_ticket_opens_in_its_own_private_category(self):
+        state = {}
+
+        async def update(transform):
+            return transform(state)
+
+        categories = {
+            1580243524643721437: Mock(spec=discord.CategoryChannel),
+            1580243901200081078: Mock(spec=discord.CategoryChannel),
+            1580244051444375552: Mock(spec=discord.CategoryChannel),
+            1580244175490650232: Mock(spec=discord.CategoryChannel),
+        }
+        channel = SimpleNamespace(id=123, send=AsyncMock(return_value=SimpleNamespace(id=456)))
+        guild = SimpleNamespace(
+            get_channel=categories.get, create_text_channel=AsyncMock(return_value=channel),
+            default_role=Mock(), me=Mock(), roles=[],
+        )
+        user = Mock(id=int(OWNER), display_avatar=SimpleNamespace(url=None))
+        user.name = "Arthur"
+        interaction = SimpleNamespace(guild_id=GUILD_ID, channel_id=SUPPORT, guild=guild, user=user)
+        cog = Tickets(None, SimpleNamespace(update=update))
+        for kind, category_id in (
+            ("denuncia", 1580243524643721437), ("apelacao", 1580243901200081078),
+            ("tecnico", 1580244051444375552), ("outros", 1580244175490650232),
+        ):
+            with self.subTest(kind=kind):
+                row = await cog.open_ticket(interaction, kind, "Solicitação")
+                options = guild.create_text_channel.await_args.kwargs
+                self.assertIs(options["category"], categories[category_id])
+                self.assertFalse(options["overwrites"][guild.default_role].view_channel)
+                self.assertTrue(options["overwrites"][user].view_channel)
+                self.assertEqual(row["cat"], kind)
+                self.assertEqual(row["state"], "open")
+
+        categories.clear()
+        guild.create_text_channel.reset_mock()
+        with self.assertLogs("GBRP", level="ERROR"), self.assertRaisesRegex(CharacterError, "indisponível"):
+            await cog.open_ticket(interaction, "denuncia", "Solicitação")
+        guild.create_text_channel.assert_not_awaited()
