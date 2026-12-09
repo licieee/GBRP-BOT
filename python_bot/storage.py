@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import socket
 from collections.abc import Callable
 from typing import Any, TypeVar
 
@@ -43,11 +44,19 @@ class MySQLStorage:
 
     async def __aenter__(self):
         settings = self.settings
-        self._connection = await connect(
-            host=settings.host, port=settings.port, database=settings.database,
-            user=settings.user, password=settings.password, autocommit=True,
-            charset="utf8mb4", connection_timeout=8, read_timeout=20, write_timeout=20,
-        )
+        try:
+            self._connection = await connect(
+                host=settings.host, port=settings.port, database=settings.database,
+                user=settings.user, password=settings.password, autocommit=True,
+                charset="utf8mb4", connection_timeout=8, read_timeout=20, write_timeout=20,
+            )
+        except socket.gaierror:
+            raise RuntimeError(
+                f"Não foi possível resolver o host MySQL {settings.host}:{settings.port}. "
+                "Confira o campo Host em Banco de dados → Visão geral → Conexão privada "
+                "e a DATABASE_URL. Ative a VLAN no app, use o mesmo cluster do banco "
+                "e faça rebuild após alterar as variáveis."
+            ) from None
         try:
             await self._initialize()
         except BaseException:
