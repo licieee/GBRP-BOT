@@ -70,7 +70,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             guild_id=GUILD_ID, guild=self.channels[VOTE_CHANNEL].guild, channel_id=VOTE_CHANNEL, message=message,
             user=SimpleNamespace(id=member_id, bot=False,
                                  roles=[SimpleNamespace(id=next(iter(STAFF_ROLES)))] if staff else []),
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock()),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock(), is_done=lambda: True),
             edit_original_response=AsyncMock(),
         )
 
@@ -82,13 +82,13 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await Session.open_panel.callback(self.cog, allowed)
         allowed.response.defer.assert_awaited_once_with(ephemeral=True)
         sent = allowed.edit_original_response.await_args.kwargs
-        self.assertEqual(sent["embed"].title, "📡 Central da equipe")
-        self.assertEqual(sent["embed"].colour.value, VOTING_BLUE)
-        self.assertIn("🗳️ Planejar a próxima sessão", [field.name for field in sent["embed"].fields])
         panel = sent["view"]
-        self.assertEqual(len(panel.children), 5)
+        self.assertEqual(panel.children[0].accent_colour.value, VOTING_BLUE)
+        self.assertIn("📡 Central da equipe", panel.children[0].children[0].children[0].content)
+        buttons = {item.label: item for item in panel.walk_children() if isinstance(item, discord.ui.Button)}
+        self.assertEqual(len(buttons), 5)
         self.assertFalse(await panel.interaction_check(denied))
-        await panel.open_poll.callback(allowed)
+        await buttons["Abrir votação"].callback(allowed)
         modal = allowed.response.send_modal.await_args.args[0]
         self.assertEqual(set(modal.fields), {"hora1", "hora2", "hora3", "temperatura"})
         await modal.callback(denied, POLL_INPUT)
@@ -163,7 +163,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Sessão iniciada", self.messages[VOTE_CHANNEL][22].embeds[0].title)
         for channel, message_id in ((SSU_CHANNEL, 11), (VOTE_CHANNEL, 22)):
             self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, OPEN_GREEN)
-        self.assertEqual(staff.edit_original_response.await_args.kwargs["embed"].colour.value, OPEN_GREEN)
+        self.assertEqual(staff.edit_original_response.await_args.kwargs["view"].children[0].accent_colour.value, OPEN_GREEN)
         self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
         self.assertEqual(self.channels[SSU_CHANNEL].send.await_args.kwargs["content"], f"🔔 <@{DEVELOPER_ID}>")
         await self.cog.apply_action(staff, "offline")
@@ -173,7 +173,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Sessão offline", self.messages[VOTE_CHANNEL][23].embeds[0].title)
         for channel, message_id in ((SSU_CHANNEL, 12), (VOTE_CHANNEL, 23)):
             self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, CLOSED_RED)
-        self.assertEqual(staff.edit_original_response.await_args.kwargs["embed"].colour.value, CLOSED_RED)
+        self.assertEqual(staff.edit_original_response.await_args.kwargs["view"].children[0].accent_colour.value, CLOSED_RED)
         self.assertIn("em breve", self.messages[VOTE_CHANNEL][23].embeds[0].description)
         self.assertEqual({key: self.state[key] for key in self.initial}, self.initial)
 

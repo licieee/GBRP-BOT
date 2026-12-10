@@ -31,7 +31,8 @@ class BankCard(discord.ui.LayoutView):
         self.container = discord.ui.Container(accent_colour=template.colour)
         self.add_item(self.container)
         self.character_count = 0
-        self.add_text(f"# {template.title}\n{template.description}")
+        self.add_text(f"# {template.title}")
+        self.add_text(template.description)
         if body:
             self.container.add_item(discord.ui.Separator())
             sections = body.split("\n\n## ", 5)
@@ -44,6 +45,7 @@ class BankCard(discord.ui.LayoutView):
         self.footer = discord.ui.TextDisplay(f"-# {template.footer.text}")
         self.container.add_item(self.footer)
         self.row = None
+        self.has_controls = False
 
     def add_text(self, content):
         self.character_count += len(content)
@@ -55,6 +57,9 @@ class BankCard(discord.ui.LayoutView):
         if separate or self.row is None or len(self.row.children) == 5:
             self.row = discord.ui.ActionRow()
             self.container.remove_item(self.footer)
+            if not self.has_controls:
+                self.container.add_item(discord.ui.Separator())
+                self.has_controls = True
             self.container.add_item(self.row)
             self.container.add_item(self.footer)
         self.row.add_item(control)

@@ -2,6 +2,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import discord
+
 from python_bot.cogs.documents import DOCUMENT_ADMIN_ROLES, Documents
 from python_bot.cogs.economy import PF
 from python_bot.cogs.rg import CharacterError
@@ -30,15 +32,19 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
             edit_original_response=AsyncMock(),
         )
 
+    def panel_text(self, interaction):
+        view = interaction.response.send_message.await_args.kwargs["view"]
+        return "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+
     async def test_panel_keeps_document_permissions(self):
         admin = self.interaction(next(iter(DOCUMENT_ADMIN_ROLES)))
         await self.cog.dashboard(admin)
-        card = admin.response.send_message.await_args.kwargs["embed"]
-        self.assertEqual([field.name for field in card.fields], ["Identidades funcionais", "Portes RP"])
+        self.assertIn("Identidades funcionais", self.panel_text(admin))
+        self.assertIn("Portes RP", self.panel_text(admin))
         police = self.interaction(PF)
         await self.cog.dashboard(police)
-        card = police.response.send_message.await_args.kwargs["embed"]
-        self.assertEqual([field.name for field in card.fields], ["Portes RP"])
+        self.assertNotIn("**Identidades funcionais**", self.panel_text(police))
+        self.assertIn("Portes RP", self.panel_text(police))
         outsider = self.interaction()
         await self.cog.dashboard(outsider)
         outsider.response.send_message.assert_awaited_once_with(
@@ -49,6 +55,7 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         police = self.interaction(PF)
         await self.cog.open_issue_form(police)
         issue = police.response.send_modal.await_args.args[0]
+        police.response.is_done = lambda: True
         await issue.callback(police, {"titular": f"{OWNER} 1", "dias": "30", "motivo": "Fundamentação RP"})
         permit = next(row for row in self.store.state["documentos"].values() if row["tipo"] == "porte")
         self.audit.assert_awaited_once()

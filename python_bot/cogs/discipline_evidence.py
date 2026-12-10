@@ -10,6 +10,7 @@ from uuid import uuid4
 import aiohttp
 import discord
 
+from ..panel_ui import panel_layout, send_panel
 from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedView
 from .discipline_files import EvidenceFile, download_evidence
@@ -107,7 +108,7 @@ class EvidenceInbox:
             self.drafts[owner.id] = draft
             view = EvidenceView(self, draft, label)
             try:
-                await channel.send(embed=view.card(), view=view, allowed_mentions=NO_MENTIONS)
+                await channel.send(view=panel_layout(view.card(), view), allowed_mentions=NO_MENTIONS)
             except BaseException:
                 if self.drafts.get(owner.id) is draft:
                     self.drafts.pop(owner.id)
@@ -226,7 +227,7 @@ class EvidenceView(LoggedView):
             if reviewing and not (draft.files or draft.links):
                 return await interaction.followup.send("Envie pelo menos uma prova antes de revisar.")
             view = EvidenceView(self.inbox, draft, self.label, reviewing=reviewing)
-            await interaction.edit_original_response(embed=view.card(), view=view, allowed_mentions=NO_MENTIONS)
+            await send_panel(interaction, view.card(), view)
             draft.reviewing = reviewing
             self.stop()
 
@@ -249,10 +250,9 @@ class EvidenceView(LoggedView):
                 return await interaction.followup.send(str(error))
             self.inbox.discard(draft)
             self.stop()
-        await interaction.edit_original_response(
-            embed=embed_card(section="Registro disciplinar", title="📋 Resultado do registro", protocol=row["id"],
-                             description=f"{result}\n**Protocolo:** `{row['id']}`"),
-            view=None, allowed_mentions=NO_MENTIONS,
+        await send_panel(
+            interaction, embed_card(section="Registro disciplinar", title="📋 Resultado do registro", protocol=row["id"],
+                                    description=f"{result}\n**Protocolo:** `{row['id']}`"),
         )
 
     @discord.ui.button(label="Voltar", emoji="↩️", style=discord.ButtonStyle.secondary)
@@ -268,6 +268,6 @@ class EvidenceView(LoggedView):
                 return await interaction.followup.send("Esta coleta de provas está indisponível.")
             self.inbox.discard(draft)
             self.stop()
-        await interaction.edit_original_response(embed=embed_card(
+        await send_panel(interaction, embed_card(
             section="Registro disciplinar", title="Coleta cancelada", description="O rascunho foi descartado."
-        ), view=None)
+        ))

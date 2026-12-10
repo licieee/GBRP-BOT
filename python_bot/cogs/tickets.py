@@ -11,6 +11,7 @@ import discord
 from discord.ext import commands
 
 from ..config import DEVELOPER_ID, GUILD_ID
+from ..panel_ui import NO_MENTIONS, legacy_panel_fields, panel_layout, send_panel
 from ..presentation import ACCENTS, COMMUNITY, display_time, embed_card
 from ..runtime_logging import LOG, LoggedView
 from .discipline import DISCIPLINE_ROLES
@@ -450,8 +451,8 @@ class Tickets(commands.Cog):
                 row = {**row, "channel": str(channel.id), "state": "open"}
                 staff_mentions = " • ".join(f"<@&{role}>" for role in TICKET_ALERT_ROLES)
                 message = await channel.send(
-                    content=f"🔔 <@{owner}> • {staff_mentions}", embed=ticket_card(row, interaction.user.display_avatar.url),
-                    view=self.controls(row),
+                    view=panel_layout(ticket_card(row, interaction.user.display_avatar.url), self.controls(row),
+                                      notice=f"🔔 <@{owner}> • {staff_mentions}"),
                     allowed_mentions=discord.AllowedMentions(
                         users=[interaction.user], roles=[discord.Object(id=role) for role in TICKET_ALERT_ROLES],
                         everyone=False, replied_user=False,
@@ -482,11 +483,11 @@ class Tickets(commands.Cog):
         if not avatar and message and message.embeds:
             avatar = message.embeds[0].thumbnail.url
         card = ticket_card(row, avatar)
-        # A mensagem antiga pode usar Components V2, que não aceita embed.
-        if message and not message.flags.components_v2:
-            await message.edit(embed=card, view=self.controls(row))
+        view = panel_layout(card, self.controls(row))
+        if message:
+            await message.edit(view=view, allowed_mentions=NO_MENTIONS, **legacy_panel_fields(message))
             return
-        sent = await channel.send(embed=card, view=self.controls(row))
+        sent = await channel.send(view=view, allowed_mentions=NO_MENTIONS)
         await self.store.update(lambda state: tickets(state)["items"][str(row["id"])].update(panel=str(sent.id)))
 
     async def transcript(self, channel, row):
@@ -564,7 +565,10 @@ class Tickets(commands.Cog):
                 except discord.HTTPException:
                     LOG.exception("Falha ao enviar aviso de fechamento do ticket %s. Aviso será tentado novamente.", ticket_id)
                     return await respond(i, "Fechamento enfileirado. A contagem começa quando o aviso for publicado.")
-            await respond(i, f"Fechamento agendado para `{protocol(row)}` em 5 segundos.")
+            await send_panel(i, embed_card(
+                section="Central de atendimento", title="⏳ Fechamento agendado", protocol=protocol(row),
+                colour=ACCENTS["warning"], description="O canal será fechado em **5 segundos**.",
+            ))
 
         await interaction.response.send_modal(Form("Fechar atendimento em 5 segundos", (
             ("motivo", "Motivo do encerramento", 800, 1),
@@ -576,7 +580,7 @@ class Tickets(commands.Cog):
             colour=ACCENTS["warning"],
             description=f"Este ticket será fechado e excluído em **5 segundos**.\n\n**Motivo:** {row['closeReason']}",
         )
-        message = await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+        message = await channel.send(view=panel_layout(card), allowed_mentions=NO_MENTIONS)
         # Count the grace period from delivery, including time spent in Discord rate limits.
         when = timestamp() + CLOSE_DELAY_MS
         await self.store.update(lambda state: get_ticket(state, row["id"]).update(
@@ -798,7 +802,10 @@ class Tickets(commands.Cog):
                 raise CharacterError("Ação inválida.")
             await self.store.update(lambda state: tickets(state)["items"].update({ticket_id: row}))
             await self.refresh(channel, row)
-        await respond(interaction, "Atendimento atualizado.")
+        await send_panel(interaction, embed_card(
+            section="Central de atendimento", title="✅ Atendimento atualizado", protocol=protocol(row),
+            description=f"Consulte os controles atualizados em <#{row['channel']}>.", colour=ACCENTS["success"],
+        ))
 
     @staticmethod
     async def toggle_writing(channel, row, allowed):
@@ -822,7 +829,7 @@ class Tickets(commands.Cog):
         for name, state in (("Abertos", "open"), ("Encerrando", "closing"), ("Encerrados", "closed")):
             card.add_field(name=name, value=str(sum(row["state"] == state for row in entries)))
         view = TicketDashboard(self, interaction.user.id, card, active)
-        await interaction.response.send_message(embed=view.card(), view=view, ephemeral=True)
+        await send_panel(interaction, view.card(), view)
 
     async def publish_panel(self, interaction):
         if not can_manage_panel(interaction):
@@ -837,10 +844,11 @@ class Tickets(commands.Cog):
             if message_id:
                 with suppress(discord.NotFound):
                     message = await channel.fetch_message(int(message_id))
-            if message and not message.flags.components_v2:
-                await message.edit(embed=card, view=self.panel_view)
+            view = panel_layout(card, self.panel_view)
+            if message:
+                await message.edit(view=view, allowed_mentions=NO_MENTIONS, **legacy_panel_fields(message))
             else:
-                message = await channel.send(embed=card, view=self.panel_view)
+                message = await channel.send(view=view, allowed_mentions=NO_MENTIONS)
                 await self.store.update(lambda state: tickets(state).update(panel=str(message.id)))
         await respond(interaction, f"Painel disponível em {message.jump_url}.")
 
@@ -900,13 +908,13 @@ class TicketDashboard(LoggedView):
     async def previous(self, interaction, _):
         self.page = max(0, self.page - 1)
         self.update_controls()
-        await interaction.response.edit_message(embed=self.card(), view=self)
+        await send_panel(interaction, self.card(), self, edit=True)
 
     @discord.ui.button(label="Próxima", emoji="➡️", row=1)
     async def next(self, interaction, _):
         self.page = min(self.page_count - 1, self.page + 1)
         self.update_controls()
-        await interaction.response.edit_message(embed=self.card(), view=self)
+        await send_panel(interaction, self.card(), self, edit=True)
 
     @discord.ui.button(label="Publicar painel de suporte", row=1)
     async def publish(self, interaction, _):

@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, RG_REVIEW_ROLE, STAFF_ROLES
+from ..panel_ui import send_panel
 from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView
 from ..storage import MySQLStorage
@@ -96,7 +97,7 @@ class HistoryView(LoggedView):
         embed = punishment_card(record, member.display_avatar.url if member else None)
         downloads = EvidenceDownloads(self.cog, self.viewer, record) if record.get("evidenciasTamanhos") else None
         async with self.cog.proofs(record, upload_budget(interaction)) as files:
-            await interaction.edit_original_response(embed=embed, attachments=files, view=downloads)
+            await send_panel(interaction, embed, downloads, files=files)
 
     @discord.ui.button(label="Anterior", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction, _):
@@ -175,7 +176,9 @@ class EvidenceDownloads(LoggedView):
                 upload_name = f"{filename}.parte-{part + 1:04}"
             file = discord.File(stream, upload_name)
             stack.callback(file.close)
-            await interaction.edit_original_response(content=content, view=view, attachments=[file])
+            card = embed_card(section="Registro disciplinar", title="📎 Prova do registro",
+                              protocol=self.row.get("id"), description=content)
+            await send_panel(interaction, card, view, files=[file])
 
 
 class Discipline(commands.Cog):
@@ -222,10 +225,7 @@ class Discipline(commands.Cog):
             files = [discord.File(io.BytesIO(text.encode()), filename=filename)]
         else:
             files = []
-        if update:
-            await interaction.response.edit_message(embed=embed, view=view)
-        else:
-            await interaction.edit_original_response(embed=embed, view=view, attachments=files)
+        await send_panel(interaction, embed, view, edit=update, files=files)
 
     @app_commands.guilds(discord.Object(id=GUILD_ID))
     @app_commands.default_permissions()
@@ -248,7 +248,7 @@ class Discipline(commands.Cog):
         for label in ("Ativa", "Arquivada", "Revogada", "Cumprida"):
             card.add_field(name=label, value=str(sum(status(row) == label for row in records.values())))
         view = DisciplinePanel(self, interaction.user.id, can_apply=disciplinary_access(interaction))
-        await interaction.response.send_message(embed=card, view=view, ephemeral=True)
+        await send_panel(interaction, card, view)
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -326,8 +326,9 @@ class Discipline(commands.Cog):
                 try:
                     await target.add_roles(role, reason=f"GBRP • {row['id']}")
                 except discord.HTTPException as error:
+                    failure = f"Discord HTTP {error.status}"
                     await self.store.update(lambda state: discipline(state)["registros"][row["id"]].update(
-                        estado="erro", aplicacaoErro=f"Discord HTTP {error.status}",
+                        estado="erro", aplicacaoErro=failure,
                     ))
                     LOG.exception("Falha ao aplicar suspensão %s.", row["id"])
                     return row, "O registro e as provas foram salvos. O Discord recusou a aplicação da suspensão."
@@ -456,7 +457,7 @@ class Discipline(commands.Cog):
                 if row["tipo"] == "escrita":
                     await self.sync_warning_roles(i.guild, row["alvo"])
                 await self.publish_penalty(i.guild, row)
-                await i.edit_original_response(embed=punishment_card(row))
+                await send_panel(i, punishment_card(row))
         async def checked(i, fields):
             try:
                 await manage(i, fields)
@@ -655,7 +656,10 @@ class ApplyModal(LoggedModal):
         try:
             await self.preview(interaction)
         except DisciplineError as error:
-            await respond(interaction, str(error))
+            await send_panel(interaction, embed_card(
+                section="Registro disciplinar", title="Operação indisponível", description=str(error),
+                colour=ACCENTS["warning"],
+            ))
 
     async def preview(self, interaction):
         duration, duration_label, quantity = 0, None, 1
@@ -688,10 +692,10 @@ class ApplyModal(LoggedModal):
         if duration_label:
             expected["duracao"] = duration_label
         await self.cog.evidence.open(interaction, expected, TYPES[self.kind])
-        await interaction.edit_original_response(embed=embed_card(
+        await send_panel(interaction, embed_card(
             section="Registro disciplinar", title="📬 Provas pela DM",
             description="Abra a DM do bot. Envie pelo menos uma prova e use **Revisar provas** para conferir antes de publicar.",
-        ), content=None, view=None)
+        ))
 
     async def read_duration_in_chat(self, interaction):
         key = interaction.user.id, interaction.channel_id
@@ -710,7 +714,10 @@ class ApplyModal(LoggedModal):
 
             waiter = asyncio.create_task(self.cog.bot.wait_for("message", check=same_channel, timeout=60))
             try:
-                await respond(interaction, "Informe a duração neste chat em até 60 segundos. Ex.: `7d`, `2s` ou `1 mês`.")
+                await send_panel(interaction, embed_card(
+                    section="Registro disciplinar", title="⏳ Duração do banimento",
+                    description="Informe a duração neste chat em até 60 segundos. Ex.: 7d, 2s ou 1 mês.",
+                ))
                 message = await waiter
             except TimeoutError:
                 raise DisciplineError("Tempo esgotado. Abra o formulário novamente para informar a duração.") from None
@@ -757,10 +764,13 @@ class DisciplinePanel(LoggedView):
                 await j.response.send_modal(ApplyModal(self.cog, member, choose.values[0]))
             choose.callback = type_selected
             selection.add_item(choose)
-            await i.response.edit_message(content="Selecione a penalidade.", view=selection)
+            await send_panel(i, embed_card(section="Registro disciplinar", title="⚖️ Tipo de penalidade",
+                                           description=f"Selecione a penalidade para <@{member.id}>."),
+                             selection, edit=True)
         control.callback = member_selected
         view.add_item(control)
-        await interaction.response.send_message("Escolha o membro para o novo registro.", view=view, ephemeral=True)
+        await send_panel(interaction, embed_card(section="Registro disciplinar", title="👤 Aplicar punição",
+                                                 description="Escolha o membro para o novo registro."), view)
 
     @discord.ui.button(label="Histórico de punições", emoji="📚", style=discord.ButtonStyle.secondary)
     async def history(self, interaction, _):
@@ -775,7 +785,8 @@ class DisciplinePanel(LoggedView):
 
         control.callback = member_selected
         view.add_item(control)
-        await interaction.response.send_message("Selecione o membro cujo histórico deseja consultar.", view=view, ephemeral=True)
+        await send_panel(interaction, embed_card(section="Registro disciplinar", title="📚 Consultar histórico",
+                                                 description="Selecione o membro cujo histórico deseja consultar."), view)
 
     @discord.ui.button(label="Revogar", style=discord.ButtonStyle.danger)
     async def revoke(self, interaction, _):
