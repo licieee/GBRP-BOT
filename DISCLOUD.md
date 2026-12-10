@@ -147,10 +147,18 @@ notificação mesmo quando a menção é somente ao cargo.
 
 ## Central de Documentos
 
-A Central de Documentos é publicada no canal de funcionais
-(`1579010160423338095`) na primeira inicialização. Em fórum, ela fica
-em um tópico próprio. Em canal de texto, o bot fixa a mensagem.
+A Central de Documentos é publicada no canal `1580073283049492572`
+após a atualização. Em fórum, ela fica em um tópico próprio. Em canal
+de texto, o bot fixa a mensagem. Se houver uma publicação anterior, o
+bot aponta a mensagem antiga para o novo painel.
 `/painel documentos` abre ou atualiza a mesma publicação.
+
+O fórum de portes (`1530972670764777582`) recebe os registros RP novos
+e antigos. Os tópicos individuais de portes e funcionais usam o nome
+do personagem. O cartão conserva o protocolo, e mudanças de situação
+atualizam a publicação vinculada. O bot mantém um índice separado para
+portes e reconhece os próprios tópicos antigos pelo protocolo.
+Em canais compartilhados, o nome do canal permanece como está.
 
 Somente o cargo **Alto Comando** (`1531391318914240664`) pode usar o
 comando, os botões e os formulários da Central. A visibilidade da
