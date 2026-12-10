@@ -25,6 +25,9 @@ class PanelUITests(unittest.IsolatedAsyncioTestCase):
         controls.add_item(choice)
         layout = panel_layout(embed_card(section="Administração", title="Painel"), controls)
         self.assertTrue(layout.is_persistent())
+        content, actions = layout.children
+        self.assertIn("◆ ADMINISTRAÇÃO", content.children[1].content)
+        self.assertEqual(actions.children[0].content, "### Controles do painel")
         select = next(item for item in layout.walk_children() if isinstance(item, discord.ui.Select))
         self.assertIsNot(select, choice)
         interaction = SimpleNamespace()

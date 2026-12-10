@@ -244,9 +244,11 @@ class Discipline(commands.Cog):
             return await respond(interaction, "Acesso disciplinar negado.")
         records = (await self.store.read()).get("disciplina", {}).get("registros", {})
         card = embed_card(section="Registro disciplinar", title="⚖️ Central de punições",
-                          description="Registros oficiais da equipe de moderação.")
+                          description="### Situação dos registros\nAcompanhe as punições e consulte o histórico por membro.")
         for label in ("Ativa", "Arquivada", "Revogada", "Cumprida"):
             card.add_field(name=label, value=str(sum(status(row) == label for row in records.values())))
+        card.add_field(name="📎 Provas e protocolo", value="As provas de novos registros são recebidas na DM do bot. "
+                       "Para revogar ou arquivar, use o protocolo exibido no histórico.", inline=False)
         view = DisciplinePanel(self, interaction.user.id, can_apply=disciplinary_access(interaction))
         await send_panel(interaction, card, view)
 

@@ -29,16 +29,17 @@ def admin_level(interaction):
 
 def dashboard(state):
     card = embed_card(section="Administração", title="⚙️ Painel administrativo",
-                      description="Acompanhe cadastros, operação e atendimentos em um só lugar.")
-    for label, value in (
-        ("Whitelist pendentes", len(state.get("pendentes", {}))), ("RG pendentes", len(state.get("rg_pendentes", {}))),
-        ("RGs cadastrados", len(state.get("rgs", {}))), ("Polícia", len(state.get("policial", {}).get("registros", {}))),
-        ("Disciplina", len(state.get("disciplina", {}).get("registros", {}))),
-        ("Falhas registradas", len(state.get("falhas", []))),
-        ("SSU", state.get("ssu", {}).get("estado") or "Sem estado"),
-        ("Votação", "Aberta" if state.get("votacao", {}).get("atual") else "Fechada"),
-    ):
-        card.add_field(name=label, value=str(value))
+                      description="Acompanhe as filas da equipe e o estado do servidor.")
+    status = {"on": "🟢 Online", "off": "🔴 Offline"}.get(state.get("ssu", {}).get("estado"), "⚪ Sem estado")
+    ballot = "Aberta" if state.get("votacao", {}).get("atual") else "Fechada"
+    card.add_field(name="📡 Operação do servidor", value=f"{status} · votação **{ballot}**", inline=False)
+    card.add_field(name="📥 Fila de análise", value=(
+        f"**{len(state.get('pendentes', {}))}** pedidos de whitelist · **{len(state.get('rg_pendentes', {}))}** solicitações de RG"
+    ), inline=False)
+    card.add_field(name="📚 Registros da cidade", value=(
+        f"**{len(state.get('rgs', {}))}** RGs · **{len(state.get('policial', {}).get('registros', {}))}** registros policiais\n"
+        f"**{len(state.get('disciplina', {}).get('registros', {}))}** registros disciplinares · **{len(state.get('falhas', []))}** falhas registradas"
+    ), inline=False)
     return card
 
 

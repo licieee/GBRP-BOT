@@ -1,6 +1,7 @@
 import asyncio
 import io
 import time
+import unicodedata
 
 import discord
 from discord.ext import commands, tasks
@@ -32,6 +33,24 @@ QUESTIONS = (
 
 class WhitelistError(Exception):
     pass
+
+
+def unverified_roles(member):
+    return [role for role in member.roles if role.id == UNVERIFIED or
+            unicodedata.normalize("NFKD", role.name.casefold()).encode("ascii", "ignore").decode().strip() == "nao verificado"]
+
+
+def resolved_review_layout(message):
+    view = discord.ui.LayoutView.from_message(message)
+    containers = [item for item in view.children if isinstance(item, discord.ui.Container)]
+    for container in containers:
+        rows = [item for item in container.children if isinstance(item, discord.ui.ActionRow)]
+        if rows and container is not containers[0]:
+            view.remove_item(container)
+        else:
+            for row in rows:
+                container.remove_item(row)
+    return view, containers[0]
 
 
 def is_staff(interaction):
@@ -149,9 +168,10 @@ class Whitelist(commands.Cog):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         await interaction.response.defer(ephemeral=True)
         embed = embed_card(section="Whitelist", title="🌲Whitelist Gramado Brasil Roleplay", description=(
-            "Antes de começar sua jornada, responda às perguntas sobre sua experiência com roleplay.\n\n"
-            "**⚠️ Informações importantes**\n"
-            "・Responda todas as perguntas com atenção.\n・Aguarde a análise da equipe.\n・Prazo de até 48 horas."
+            "### 🎫 Entrada na cidade\nA whitelist libera o acesso ao servidor de RP.\n\n"
+            f"**Formulário** · {len(QUESTIONS)} perguntas enviadas por DM. Você tem **24 horas** para responder.\n"
+            "**Análise** · Depois do envio, aguarde o retorno da equipe em até **48 horas**.\n"
+            "**Acesso** · Quando o pedido for aprovado, o bot troca seu cargo para Verificado."
         ))
         files = []
         if banner:
@@ -274,12 +294,7 @@ class Whitelist(commands.Cog):
         with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
             message = interaction.message
             if message.flags.components_v2:
-                view = discord.ui.LayoutView.from_message(message)
-                for container in view.children:
-                    if isinstance(container, discord.ui.Container):
-                        for row in list(container.children):
-                            if isinstance(row, discord.ui.ActionRow):
-                                container.remove_item(row)
+                view, _ = resolved_review_layout(message)
                 await message.edit(view=view, allowed_mentions=NO_MENTIONS)
             else:
                 await message.edit(view=None)
@@ -321,16 +336,7 @@ class Whitelist(commands.Cog):
                 except discord.NotFound:
                     member = None
                 if approve:
-                    role = interaction.guild.get_role(VERIFIED)
-                    if not role or member is None:
-                        raise WhitelistError("Jogador ou cargo de verificado indisponível.")
-                    await member.add_roles(role, reason="Whitelist aprovada")
-                    member = await interaction.guild.fetch_member(int(user_id))
-                    if not member.get_role(VERIFIED):
-                        raise WhitelistError("Cargo não foi atribuído. Pedido mantido.")
-                    if unverified := member.get_role(UNVERIFIED):
-                        with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
-                            await member.remove_roles(unverified, reason="Whitelist aprovada")
+                    member = await self.verify_member(interaction.guild, member)
                 elif member and member.get_role(VERIFIED):
                     raise WhitelistError("O jogador já tem whitelist.")
 
@@ -347,12 +353,8 @@ class Whitelist(commands.Cog):
             with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                 colour = ACCENTS["success" if approve else "danger"]
                 if message.flags.components_v2:
-                    view = discord.ui.LayoutView.from_message(message)
-                    container = next(item for item in view.children if isinstance(item, discord.ui.Container))
+                    view, container = resolved_review_layout(message)
                     container.accent_colour = colour
-                    for row in list(container.children):
-                        if isinstance(row, discord.ui.ActionRow):
-                            container.remove_item(row)
                     summary = f"**📌 Resultado** · **{result.upper()}** • {interaction.user.mention}"
                     attachments = list(message.attachments)
                     if reason and view.content_length() + len(summary) + len(reason) + 25 > 3900:
@@ -377,6 +379,30 @@ class Whitelist(commands.Cog):
             await respond(interaction, f"Pedido {result}.")
         except WhitelistError as error:
             await respond(interaction, str(error))
+
+    async def verify_member(self, guild, member):
+        verified = guild.get_role(VERIFIED)
+        if verified is None or member is None:
+            raise WhitelistError("Jogador ou cargo Verificado indisponível. Pedido mantido em análise.")
+        try:
+            if not member.get_role(VERIFIED):
+                await member.add_roles(verified, reason="Whitelist aprovada")
+                member = await guild.fetch_member(member.id)
+            if not member.get_role(VERIFIED):
+                raise WhitelistError("O Discord ainda não confirmou o cargo Verificado. Pedido mantido em análise.")
+            if roles := unverified_roles(member):
+                await member.remove_roles(*roles, reason="Whitelist aprovada")
+                member = await guild.fetch_member(member.id)
+        except discord.HTTPException as error:
+            LOG.warning("[WHITELIST] Falha ao atualizar cargos | membro=%s | HTTP=%s | código=%s",
+                        member.id, error.status, error.code, exc_info=True)
+            raise WhitelistError(
+                "A atualização dos cargos falhou. Confira a hierarquia e a permissão Gerenciar Cargos do bot. "
+                "O pedido continua em análise e pode ser aprovado novamente."
+            ) from error
+        if not member.get_role(VERIFIED) or unverified_roles(member):
+            raise WhitelistError("O Discord ainda não confirmou a troca de cargos. Pedido mantido em análise.")
+        return member
 
     @tasks.loop(minutes=5)
     async def clean_sessions(self):

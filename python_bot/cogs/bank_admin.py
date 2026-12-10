@@ -45,27 +45,34 @@ class AdminBank:
                       for r in e["pendencias"].values())
         count = sum(company_status(c) != "encerrada" for c in e["empresas"].values())
         card = self.card(i, ADMIN, "🏦 Administração do Banrisul RP", (
-            f"**Contas pessoais** `{len(e['contas'])}` • **Empresas** `{count}` • **Ativos BVG** `{len(e['ativos'])}`\n"
-            f"**Multas ativas** `{fines}` • **Dividendos pendentes** `{pending}`\n"
-            f"**Alertas reservados** `{len(e['alertasFinanceiros'])}`"
+            f"### Carteira do banco\n**{len(e['contas'])}** contas pessoais · **{count}** empresas · **{len(e['ativos'])}** ativos BVG\n\n"
+            f"## Fila de acompanhamento\n**{fines}** multas ativas · **{pending}** dividendos pendentes · "
+            f"**{len(e['alertasFinanceiros'])}** alertas reservados"
         ), roles=ECON_ADMIN)
-        buttons = (
+        accounts = (
             ("Publicar banco", self.publish_bank, "🏦", PRIMARY),
             ("Ver empresas", self.companies, "🏢", PRIMARY),
             ("Consultar contas", self.staff_accounts, "🔍", PRIMARY),
+            ("Carteiras de facção", lambda j: self.staff_accounts(j, faction=True), "💼", PRIMARY),
+        )
+        adjustments = (
             ("Pagar assalto RP", self.faction_rewards(), "🎭", SUCCESS),
             ("Adicionar dinheiro", self.adjust_form(True), "➕", SUCCESS),
             ("Debitar dinheiro", self.adjust_form(False), "➖", DANGER),
             ("Remover conta", self.remove_account_form(), "🗄️", DANGER),
-            ("Carteiras de facção", lambda j: self.staff_accounts(j, faction=True), "💼", PRIMARY),
+        )
+        services = (
             ("Gerenciar comunicados", self.bank_notices, "📢", PRIMARY),
             ("Gerenciar investimentos", self.staff_markets, "📈", PRIMARY),
             ("Gerenciar salários", self.staff_salary, "💵", PRIMARY),
             ("Gerenciar cassino", self.staff_casino, "🎰", PRIMARY),
             ("Configurar canais e taxa RP", self.channel_form(), "⚙️", PRIMARY),
         )
-        for label, action, icon, tone in buttons:
-            card.button(label, action, emoji=icon, style=tone)
+        for group, buttons in (("Contas e atendimento", accounts), ("Lançamentos e baixa de conta", adjustments),
+                               ("Serviços e configuração", services)):
+            card.action_group(group)
+            for label, action, icon, tone in buttons:
+                card.button(label, action, emoji=icon, style=tone)
         navigation(card, self.staff)
         await present(i, card, edit=True)
 

@@ -252,17 +252,30 @@ class Police(commands.Cog):
 
         if not allowed(interaction):
             return await private_error(interaction, "Seu cargo não autoriza o acesso à central policial.")
+        access = police_access(interaction)
+        summary = "Acesse os extratos autorizados pelo Judiciário."
+        if access:
+            section = (await self.store.read()).get("policial", {})
+            records = tuple(section.get("registros", {}).values())
+            wanted = sum(row.get("situacao") == "ativo" and row.get("tipo") in CATEGORIES["mandados"][1] for row in records)
+            fines = sum(row.get("situacao") == "ativo" and row.get("tipo") == "multa" and not fine_paid(row) for row in records)
+            summary = (
+                f"### Panorama da operação\n**{len(records)}** registros · **{wanted}** mandados e procurados ativos · "
+                f"**{fines}** multas pendentes\n\n"
+                "As consultas e alterações são registradas na auditoria policial."
+            )
         session = PoliceSession(interaction.user.id, allowed)
-        card = session.card(
-            interaction, "🚔 Central de operações policiais",
-            "**Atendimento reservado**\nEscolha uma operação para consultar um cidadão, "
-            "registrar ou acompanhar ocorrências, multas e mandados.",
-        )
-        if police_access(interaction):
-            for action, label, emoji in PERSON_ACTIONS:
-                card.button(label, lambda i, a=action, title=label: self.select_person(i, a, title), emoji=emoji)
+        card = session.card(interaction, "🚔 Central de operações policiais", summary)
+        if access:
+            for group, actions in (("Atendimento e registros", PERSON_ACTIONS[:2]), ("Revisão e publicações", PERSON_ACTIONS[2:])):
+                card.action_group(group)
+                for action, label, emoji in actions:
+                    card.button(label, lambda i, a=action, title=label: self.select_person(i, a, title), emoji=emoji)
+            card.action_group("Monitoramento")
             card.button("Procurados e mandados", self.wanted, emoji="🚨")
         if in_roles(interaction, POLICE_FINANCE_ROLES):
+            if not access:
+                card.action_group("Autorizações financeiras")
             card.button("Inteligência financeira", self.financial, emoji="💳")
         await present(interaction, card, edit=True)
 

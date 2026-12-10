@@ -3,12 +3,23 @@
 from copy import copy
 from io import BytesIO
 from itertools import groupby
+import re
 
 import discord
 
 from .runtime_logging import interaction_failure
 
 NO_MENTIONS = discord.AllowedMentions.none()
+PANEL_HEADER = re.compile(r"^\x60\x60\x60ansi\n([^\n]+)\n[^\n]+\n\x60\x60\x60(?:\n\n)?")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def panel_intro(text):
+    header = PANEL_HEADER.match(text)
+    if header is None:
+        return "", text
+    label = ANSI.sub("", header[1]).replace("[", "").replace("]", "")
+    return f"-# ◆ {label}", text[header.end():]
 
 
 class PanelLayout(discord.ui.LayoutView):
@@ -57,12 +68,9 @@ def panel_layout(card, controls=None, *, files=(), notice=None):
             container.add_item(discord.ui.Section(heading, accessory=discord.ui.Thumbnail(card.thumbnail.url)))
         else:
             container.add_item(heading)
-    text = card.description or ""
-    if text.startswith("```ansi\n") and "```\n\n" in text:
-        header, body = text.split("```\n\n", 1)
-        container.add_item(discord.ui.TextDisplay(header + "```"))
-        container.add_item(discord.ui.Separator())
-        text = body
+    label, text = panel_intro(card.description or "")
+    if label:
+        container.add_item(discord.ui.TextDisplay(label))
     if text:
         container.add_item(discord.ui.TextDisplay(text))
     if card.fields:
@@ -77,14 +85,18 @@ def panel_layout(card, controls=None, *, files=(), notice=None):
         attachment = f"attachment://{file.filename}"
         if attachment not in {card.image.url, card.thumbnail.url}:
             container.add_item(discord.ui.File(attachment))
-    if controls is not None and controls.children:
-        container.add_item(discord.ui.Separator())
-        ordered = sorted(controls.children, key=lambda item: item._rendered_row or 0)
-        for _, row in groupby(ordered, key=lambda item: item._rendered_row or 0):
-            container.add_item(discord.ui.ActionRow(*(control_copy(item) for item in row)))
     footer = [card.footer.text, f"<t:{int(card.timestamp.timestamp())}:f>" if card.timestamp else None]
     if any(footer):
         container.add_item(discord.ui.TextDisplay("-# " + " • ".join(part for part in footer if part)))
+    if controls is not None and controls.children:
+        actions = discord.ui.Container(
+            discord.ui.TextDisplay("### Controles do painel"),
+            accent_colour=card.colour,
+        )
+        view.add_item(actions)
+        ordered = sorted(controls.children, key=lambda item: item._rendered_row or 0)
+        for _, row in groupby(ordered, key=lambda item: item._rendered_row or 0):
+            actions.add_item(discord.ui.ActionRow(*(control_copy(item) for item in row)))
     return view
 
 
