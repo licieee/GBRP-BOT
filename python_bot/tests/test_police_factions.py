@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import discord
 
@@ -221,7 +221,7 @@ class FactionPanelsTests(unittest.IsolatedAsyncioTestCase):
                 "EMP-1": dict(id="EMP-1", owner=str(OWNER), nome="Empresa RP", saldo=0),
             }},
         })
-        self.hub = BankHub(SimpleNamespace(store=self.store, bot=None))
+        self.hub = BankHub(SimpleNamespace(store=self.store, bot=None, audit=AsyncMock()))
         self.admin = next(iter(ECON_ADMIN))
 
     def faction_interaction(self, role=FACTION):
@@ -261,6 +261,64 @@ class FactionPanelsTests(unittest.IsolatedAsyncioTestCase):
         await self.hub.faction_characters(j)
         self.assertIn("/banco consultar", texts(output(j)))
         self.assertEqual(set(self.store.state["economia"]["contas"]), {str(OTHER)})
+
+    async def conversion_picker(self):
+        home = self.faction_interaction()
+        await self.hub.faction(home, FIRST, "ACC-A")
+        picker = self.faction_interaction()
+        await button(output(home), "Lavagem RP").callback(picker)
+        return output(picker)
+
+    async def test_conversion_picker_lists_only_active_owned_and_member_companies(self):
+        self.store.state["economia"]["empresas"].update({
+            "EMP-MEMBER": dict(id="EMP-MEMBER", owner=str(OTHER), nome="Alfa Transportes", membros=[OWNER], saldo=0),
+            "EMP-OUTSIDE": dict(owner=str(OTHER), nome="Empresa externa", saldo=0),
+            "EMP-SUSPENDED": dict(owner=str(OWNER), nome="Empresa suspensa", statusRp="suspensa", saldo=0),
+        })
+        picker = await self.conversion_picker()
+        menu = next(item for item in picker.walk_children() if isinstance(item, discord.ui.Select))
+        self.assertEqual([(option.label, option.description) for option in menu.options],
+                         [("Alfa Transportes", "Membro"), ("Empresa RP", "Titular")])
+        menu._values = [menu.options[0].value]
+        selected = self.faction_interaction()
+        await menu.callback(selected)
+        modal = selected.response.send_modal.await_args.args[0]
+        self.assertEqual(list(modal.fields), ["valor"])
+
+        submitted = self.faction_interaction()
+        await modal.callback(submitted, {"valor": "60,00"})
+        self.assertIn("**Empresa** Alfa Transportes", texts(output(submitted)))
+        self.assertIn("R$ 51,00", texts(output(submitted)))
+        confirmed = self.faction_interaction()
+        await button(output(submitted), "Confirmar").callback(confirmed)
+        e = self.store.state["economia"]
+        operation, = e["lavagens"].values()
+        self.assertEqual((operation["empresa"], operation["empresaNome"], operation["valor"], operation["liquido"]),
+                         ("EMP-MEMBER", "Alfa Transportes", 6000, 5100))
+        self.assertEqual(e["contas"][FIRST]["sujo"], 4000)
+        self.assertIn("**Empresa** Alfa Transportes", texts(output(confirmed)))
+
+    async def test_conversion_rechecks_company_access_at_confirmation(self):
+        company = self.store.state["economia"]["empresas"]["EMP-1"]
+        company.update(owner=str(OTHER), membros=[str(OWNER)])
+        picker = await self.conversion_picker()
+        menu = next(item for item in picker.walk_children() if isinstance(item, discord.ui.Select))
+        menu._values = [menu.options[0].value]
+        selected = self.faction_interaction()
+        await menu.callback(selected)
+        modal = selected.response.send_modal.await_args.args[0]
+        submitted = self.faction_interaction()
+        await modal.callback(submitted, {"valor": "60,00"})
+        company["membros"].clear()
+        snapshot = deepcopy(self.store.state)
+        confirmed = self.faction_interaction()
+        await button(output(submitted), "Confirmar").callback(confirmed)
+        self.assertIn("sem autorização", texts(output(confirmed)))
+        self.assertEqual(self.store.state, snapshot)
+
+        empty = await self.conversion_picker()
+        self.assertIn("Nenhuma empresa ativa vinculada", texts(empty))
+        self.assertFalse(any(isinstance(item, discord.ui.Select) for item in empty.walk_children()))
 
     async def test_pending_conversion_keeps_controls_and_history_personal(self):
         now = timestamp()

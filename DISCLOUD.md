@@ -17,7 +17,9 @@ usam Components V2, com extratos anexados e avisos privados.
   o painel de abertura por `/painel banco staff`.
 - `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
   membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
-  separados, vinculados a eventos RP, com processamento no MySQL.
+  separados, vinculados a eventos RP, com processamento no MySQL. Em
+  **Lavagem RP**, escolha pelo nome uma empresa ativa da qual você seja
+  titular ou membro e informe o valor da conversão.
 - Em `/painel banco staff`, **Pagar assalto RP** aceita um ou mais participantes
   com cargo de facção. No Assalto RP, o painel divide o total entre os
   participantes quando houver mais de um. No Evento RP, cada participante

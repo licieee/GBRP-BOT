@@ -312,12 +312,18 @@ def faction_suspended(state, key, now):
     )
 
 
+def conversion_company_access(company, actor):
+    if company_status(company) == "ativa":
+        return company_access(company, str(actor))
+    return None
+
+
 def start_conversion(state, key, number, cid, amount, actor, now):
     e = economy(state)
     a = personal_account(state, key, number)
     c = company_for(e, cid)
     if (str(owner_and_slot(key)[0]) != str(actor) or locked(a) or a.get("carteiraFaccaoRemovidaEm")
-            or faction_suspended(state, key, now) or not company_access(c, str(actor)) or company_status(c) != "ativa"):
+            or faction_suspended(state, key, now) or not conversion_company_access(c, actor)):
         raise CharacterError("Conta, carteira ou empresa sem autorização para a operação.")
     if any(row.get("status") in CONVERTING and (str(row["uid"]) == key or row["empresa"] == cid)
            for row in e["lavagens"].values()):
