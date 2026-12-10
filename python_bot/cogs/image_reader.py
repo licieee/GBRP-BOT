@@ -2,7 +2,7 @@
 
 import asyncio
 import io
-import os
+import sys
 from pathlib import Path
 
 import discord
@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 from ..config import DEVELOPER_ID
 from ..runtime_logging import LOG
 
-TESSDATA = Path(__file__).resolve().parents[1] / "ocr_data"
+OCR_WORKER = Path(__file__).resolve().parents[1] / "ocr_worker.py"
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
@@ -65,8 +65,8 @@ def prepare_image(data):
 async def transcribe(data):
     page = await asyncio.to_thread(prepare_image, data)
     process = await asyncio.create_subprocess_exec(
-        "tesseract", "stdin", "stdout", "--tessdata-dir", str(TESSDATA), "-l", "por+eng", "--psm", "3",
-        env={"PATH": os.environ.get("PATH", os.defpath), "OMP_THREAD_LIMIT": "1"},
+        sys.executable, str(OCR_WORKER),
+        env={"OMP_THREAD_LIMIT": "1"},
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     try:
@@ -80,7 +80,7 @@ async def transcribe(data):
         await process.wait()
         raise
     if process.returncode:
-        LOG.error("[OCR] Tesseract retornou código %s | %s", process.returncode, error.decode("utf-8", "replace")[:300])
+        LOG.error("[OCR] OCR local retornou código %s | %s", process.returncode, error.decode("utf-8", "replace")[-450:].strip())
         raise ImageReadError("O leitor não conseguiu processar essa imagem.")
     return output.decode("utf-8", "replace").strip()
 
@@ -115,9 +115,6 @@ class ImageReader(commands.Cog):
             except TimeoutError:
                 LOG.warning("[OCR] Tempo de reconhecimento excedido.")
                 return await ctx.reply("A leitura demorou demais. Tente recortar a imagem na área com texto.", mention_author=False)
-            except FileNotFoundError:
-                LOG.exception("[OCR] Tesseract indisponível. Verifique APT=tesseract na Discloud.")
-                return await ctx.reply("O leitor de imagens está indisponível neste momento.", mention_author=False)
             except Exception:
                 LOG.exception("[OCR] Falha inesperada durante a transcrição.")
                 return await ctx.reply("Não consegui transcrever esta imagem.", mention_author=False)
