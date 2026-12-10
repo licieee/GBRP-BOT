@@ -145,6 +145,28 @@ para identificar esta versão. Se o cargo não puder ser mencionado no canal, o 
 registra o motivo no console da Discloud. Um membro com esse cargo pode receber a
 notificação mesmo quando a menção é somente ao cargo.
 
+## Central de Documentos
+
+A Central de Documentos é publicada no canal de funcionais
+(`1579010160423338095`) na primeira inicialização. Em fórum, ela fica
+em um tópico próprio. Em canal de texto, o bot fixa a mensagem.
+`/painel documentos` abre ou atualiza a mesma publicação.
+
+Somente o cargo **Alto Comando** (`1531391318914240664`) pode usar o
+comando, os botões e os formulários da Central. A visibilidade da
+mensagem principal acompanha as permissões do canal. Os dados do
+personagem aparecem nas respostas privadas. O botão **Instruções**
+explica todas as etapas.
+
+- **Emitir porte** seleciona o titular e o RG aprovado e pede validade
+  e fundamentação RP.
+- **Cadastrar** registra o vínculo entre a instituição e o personagem.
+  **Emitir funcional** confirma a emissão pelo painel. A emissão automática
+  já existente continua disponível quando o bot sincroniza o vínculo.
+- **Gerenciar documentos** oferece as ações válidas para cada documento.
+  **Consultar cadastros** mostra os documentos e os vínculos do membro.
+  **Atualizar** recarrega a mensagem fixa.
+
 ## Comunicados oficiais
 
 Use `/comunicado criar canal:#comunicados` e, se quiser, anexe um banner

@@ -7,12 +7,12 @@ import logging
 import discord
 from discord.ext import commands, tasks
 
+from ..config import FUNCTIONAL_CHANNEL_ID as CHANNEL_ID
 from ..config import GUILD_ID
 from ..presentation import ACCENTS, embed_card
 from .documents import NAMES, document_status, format_date
 from .rg_photo import owner_and_slot
 
-CHANNEL_ID = 1579010160423338095
 log = logging.getLogger(__name__)
 FIELDS = ("uid", "rg", "nome", "instituicao", "cargo", "matricula", "em", "validade", "suspensoAte")
 

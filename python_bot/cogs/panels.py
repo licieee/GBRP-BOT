@@ -198,7 +198,7 @@ class Panels(commands.Cog):
                 await message.pin(reason="Painel administrativo GBRP")
         await respond(interaction, f"Painel administrativo disponível em {message.jump_url}.")
 
-    @painel.command(name="documentos", description="Gerencia funcionais automáticas e portes RP")
+    @painel.command(name="documentos", description="Publica ou atualiza o painel de documentos do Alto Comando")
     async def documents(self, interaction: discord.Interaction):
         await self.dispatch(interaction, "Documents", "dashboard")
 
