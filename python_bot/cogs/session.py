@@ -4,7 +4,7 @@ import asyncio
 import re
 import time
 from contextlib import suppress
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import discord
@@ -20,6 +20,7 @@ from .session_cards import BALLOT_EMOJIS, EMBED_VERSION, FOOTER, LEGACY_FOOTER, 
 from .ssu import parse_hours
 
 STAFF_ONLY = "O uso deste painel é exclusivo para membros da equipe."
+BALLOT_OPEN = "Já existe uma votação aberta. Encerre ou cancele a votação atual."
 CHANNELS = {"sessao": SSU_CHANNEL, "votacao": VOTE_CHANNEL}
 SESSION_ROLE_MENTIONS = discord.AllowedMentions(everyone=False, users=False,
                                                roles=[discord.Object(SSU_PING_ROLE)], replied_user=False)
@@ -59,6 +60,8 @@ def poll_fields(fields):
 
 def prepare_notice(current, destination, kind):
     previous = current["avisos"].get(destination, {}).get("versao", 0)
+    if previous and notice_pending(current, destination):
+        current.setdefault("versoesSubstituidas", {}).setdefault(destination, []).append(previous)
     current["avisos"][destination] = {
         "tipo": kind, "versao": max(time.time_ns() // 1_000_000, previous + 1),
     }
@@ -75,12 +78,16 @@ def notice_pending(current, destination):
             != current["publicados"].get(destination, {}).get("versao"))
 
 
+def ballot_is_open(current):
+    return current["avisos"].get("votacao", {}).get("tipo") == "votacao"
+
+
 def change_session(state, action, poll=None):
     current = session(state)
-    active = current["avisos"].get("votacao", {}).get("tipo") == "votacao"
+    active = ballot_is_open(current)
     if action == "votacao":
         if active:
-            raise CharacterError("Já existe uma votação aberta. Encerre ou cancele a votação atual.")
+            raise CharacterError(BALLOT_OPEN)
         current["votacao"] = poll
         prepare_notice(current, "votacao", action)
     elif action in {"resultado", "cancelada"}:
@@ -90,9 +97,12 @@ def change_session(state, action, poll=None):
             current.pop("votacao", None)
         prepare_notice(current, "votacao", action)
     else:
+        if current["avisos"].get("sessao", {}).get("tipo") == action:
+            return False
         current.pop("votacao", None)
         prepare_notice(current, "sessao", action)
         prepare_notice(current, "votacao", action)
+    return True
 
 
 class SessionBallot(LoggedView):
@@ -124,6 +134,17 @@ class SessionPanel(LoggedView):
 
     @discord.ui.button(label="Abrir votação", emoji="🗳️", style=discord.ButtonStyle.primary, row=0)
     async def open_poll(self, interaction, _):
+        try:
+            async with asyncio.timeout(2):
+                current = session(await self.cog.store.read())
+        except TimeoutError:
+            LOG.warning("[SESSÃO] Tempo limite ao verificar se existe votação | interação=%s", interaction.id)
+            return await interaction.response.send_message(
+                "A consulta da votação demorou demais. Clique em Abrir votação novamente.", ephemeral=True,
+            )
+        if ballot_is_open(current):
+            return await interaction.response.send_message(BALLOT_OPEN, ephemeral=True)
+
         async def submit(i, fields):
             if not in_roles(i, STAFF_ROLES):
                 return await i.edit_original_response(content=STAFF_ONLY)
@@ -187,21 +208,16 @@ class Session(commands.Cog):
         if not in_roles(interaction, STAFF_ROLES):
             return await interaction.edit_original_response(content=STAFF_ONLY)
         async with self.lock:
-            destinations = CHANNELS if action in {"online", "offline"} else ("votacao",)
-            current = session(await self.store.read())
-            if any(notice_pending(current, name) for name in destinations):
-                await self.sync()
-                current = session(await self.store.read())
-                if any(notice_pending(current, name) for name in destinations):
-                    return await interaction.edit_original_response(
-                        content="Há um aviso anterior aguardando publicação. Tente novamente em instantes.",
-                    )
             try:
-                await self.store.update(lambda state: change_session(state, action, poll))
+                changed = await self.store.update(lambda state: change_session(state, action, poll))
             except CharacterError as error:
                 return await interaction.edit_original_response(content=str(error))
-            LOG.info("[SESSÃO] %s | responsável=%s", action, interaction.user.id)
+            if changed:
+                LOG.info("[SESSÃO] %s | responsável=%s", action, interaction.user.id)
             synced = await self.sync()
+        if not changed and synced:
+            status = "aberta" if action == "online" else "fechada"
+            return await interaction.edit_original_response(content=f"A sessão já está {status}.")
         card = action_card(action, synced=synced, logo=guild_logo(interaction.guild))
         await send_panel(interaction, card)
 
@@ -251,7 +267,8 @@ class Session(commands.Cog):
                 previous.get("versaoVisual") != EMBED_VERSION
                 or (is_ballot and previous.get("versaoVotos") != current["votacao"].get("versaoVotos", 0))
             )
-            if not pending and not refresh and not current["remocoes"].get(destination):
+            superseded = current.get("versoesSubstituidas", {}).get(destination, ())
+            if not pending and not refresh and not superseded and not current["remocoes"].get(destination):
                 continue
             try:
                 channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
@@ -261,6 +278,14 @@ class Session(commands.Cog):
                     await self.publish(channel, current, destination, previous)
                 elif refresh:
                     await self.refresh_notice(channel, current, destination, previous)
+                for version in superseded:
+                    message = await self.find_notice(channel, version)
+                    if message:
+                        with suppress(discord.NotFound):
+                            await channel.get_partial_message(message.id).delete()
+                    await self.store.update(
+                        lambda state: session(state)["versoesSubstituidas"][destination].remove(version),
+                    )
                 for old in current["remocoes"].get(destination, ()):
                     with suppress(discord.NotFound):
                         await channel.get_partial_message(int(old)).delete()
@@ -293,29 +318,39 @@ class Session(commands.Cog):
             rendered["versaoVotos"] = current["votacao"].get("versaoVotos", 0)
         await self.store.update(lambda state: session(state)["publicados"][destination].update(rendered))
 
+    async def find_notice(self, channel, version):
+        stamp = datetime.fromtimestamp(version / 1000, timezone.utc)
+        async for message in channel.history(limit=50, after=stamp - timedelta(seconds=5)):
+            if message.author.id == self.bot.user.id and any(
+                item.footer.text in {FOOTER, LEGACY_FOOTER} and item.timestamp == stamp
+                for item in message.embeds
+            ):
+                return message
+        return None
+
     async def publish(self, channel, current, destination, previous):
         desired = current["avisos"][destination]
         card = notice_card(current, destination, logo=guild_logo(channel.guild))
         content = notification_content(desired["tipo"], destination)
         view = self.notice_view(current, destination)
         receipt = {"versao": desired["versao"]}
-        after = card.timestamp - timedelta(seconds=5)
-        # Adopt an announcement the bot sent before a lost response or a restart.
-        async for message in channel.history(limit=50, after=after):
-            if message.author.id == self.bot.user.id and any(
-                item.footer.text in {FOOTER, LEGACY_FOOTER} and item.timestamp == card.timestamp
-                for item in message.embeds
-            ):
-                break
-        else:
+        # Reuse an announcement sent before a lost response or a restart.
+        message = await self.find_notice(channel, desired["versao"])
+        if message is None:
             message = await channel.send(
                 content=content, embed=card, view=view,
                 allowed_mentions=SESSION_ROLE_MENTIONS if content else NO_MENTIONS,
                 nonce=f"st:{destination}:{desired['versao']}",
             )
-            receipt["versaoVisual"] = EMBED_VERSION
-            if view is not None:
-                receipt["versaoVotos"] = current["votacao"].get("versaoVotos", 0)
+            LOG.info("[SESSÃO] Aviso publicado | tipo=%s | canal=%s | cargo mencionado=%s",
+                     desired["tipo"], channel.id, SSU_PING_ROLE if content else "nenhum")
+        else:
+            await channel.get_partial_message(message.id).edit(
+                content=content, embed=card, view=view, allowed_mentions=NO_MENTIONS,
+            )
+        receipt["versaoVisual"] = EMBED_VERSION
+        if view is not None:
+            receipt["versaoVotos"] = current["votacao"].get("versaoVotos", 0)
         message_id = str(message.id)
 
         def remember(state):
@@ -334,7 +369,7 @@ class Session(commands.Cog):
             try:
                 await self.sync()
             except Exception:
-                LOG.exception("[SESSÃO] Falha ao retomar publicações do painel de teste.")
+                LOG.exception("[SESSÃO] Falha ao retomar publicações do painel.")
 
     @retry_publications.before_loop
     async def wait_for_discord(self):

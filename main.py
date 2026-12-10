@@ -82,10 +82,10 @@ class GBRPCommandTree(discord.app_commands.CommandTree):
         if isinstance(error, discord.app_commands.CommandNotFound) and interaction.guild_id == GUILD_ID:
             log.warning("[SLASH] Rota desconhecida: %s.", error)
             if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Este comando ainda não está disponível na versão Python do bot.",
-                    ephemeral=True,
-                )
+                message = ("Este comando foi substituído por **/sessao**."
+                           if error.name in {"ssu", "votacao"} else
+                           "Este comando ainda não está disponível na versão Python do bot.")
+                await interaction.response.send_message(message, ephemeral=True)
             return
         command = getattr(interaction.command, "qualified_name", "desconhecido")
         await interaction_failure(interaction, error, f"/{command}")
@@ -131,9 +131,10 @@ class GBRPBot(commands.Bot):
                 continue
             replacement, expected = REPLACED_GROUPS[command.name]
             paths = registered_command_keys([command])
-            if replacement in available and paths <= expected:
-                replacements.append((command, replacement, paths))
-                missing -= paths
+            obsolete = paths & expected
+            if replacement in available and obsolete and (replacement == ("sessao",) or paths <= expected):
+                replacements.append((command, replacement, obsolete))
+                missing -= obsolete
         protected_groups = {path[0] for path in missing}
         if missing:
             names = ", ".join("/" + " ".join(command) for command in sorted(missing))
@@ -141,6 +142,7 @@ class GBRPBot(commands.Bot):
 
         registered = active.copy()
         synced = 0
+        published = set()
         for command in local:
             if command.name in protected_groups:
                 continue
@@ -153,21 +155,45 @@ class GBRPBot(commands.Bot):
                 registered = {path for path in registered if path[0] != command.name}
                 registered.update(paths)
                 synced += 1
-                for old_command, replacement, old_paths in replacements:
-                    if replacement not in paths:
-                        continue
-                    try:
-                        await old_command.delete()
-                    except discord.NotFound:
-                        pass
-                    except discord.HTTPException:
-                        log.exception("Falha ao remover o grupo substituído /%s.", old_command.name)
-                        continue
-                    registered -= old_paths
-                    log.info("Grupo /%s substituído por /%s.", old_command.name, " ".join(replacement))
+                published.update(paths)
+        for old_command, replacement, old_paths in replacements:
+            if replacement in published and await self.retire_command(old_command, old_paths, scope="servidor"):
+                registered -= old_paths
+        if ("sessao",) in published:
+            await self.retire_global_session_commands()
         self.synced_groups = synced
         self.available_slash = len(available & registered)
         log.info("%d grupos/comandos sincronizados, %d rotas Python registradas.", synced, self.available_slash)
+
+    async def retire_command(self, command, obsolete, *, scope):
+        paths = registered_command_keys([command])
+        try:
+            if paths == obsolete:
+                await command.delete()
+            else:
+                options = [option for option in command.options if (command.name, option.name) not in obsolete]
+                await command.edit(options=options)
+        except discord.NotFound:
+            return True
+        except discord.HTTPException:
+            log.exception("[SLASH] Falha ao remover rotas de /%s no escopo %s.", command.name, scope)
+            return False
+        for path in sorted(obsolete):
+            log.info("[SLASH] /%s removido do escopo %s.", " ".join(path), scope)
+        return True
+
+    async def retire_global_session_commands(self):
+        try:
+            remote = await self.tree.fetch_commands()
+        except discord.HTTPException:
+            log.exception("[SLASH] Falha ao consultar comandos globais legados da sessão.")
+            return
+        for command in remote:
+            if command.type != discord.AppCommandType.chat_input or command.name not in {"ssu", "votacao"}:
+                continue
+            obsolete = registered_command_keys([command]) & REPLACED_GROUPS[command.name][1]
+            if obsolete:
+                await self.retire_command(command, obsolete, scope="global")
 
     async def on_ready(self):
         latency = self.latency
