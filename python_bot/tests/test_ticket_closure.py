@@ -149,7 +149,9 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
                 yield message
 
         dm = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=940)))
-        ratings = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=950)))
+        edit = AsyncMock()
+        ratings = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=950)),
+                                  get_partial_message=Mock(return_value=SimpleNamespace(edit=edit)))
         owner = SimpleNamespace(dm_channel=dm)
         bot = SimpleNamespace(get_user=lambda user_id: owner if user_id == OWNER else None)
         restarted = Tickets(bot, self.cog.store)
@@ -161,8 +163,10 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
                          [f"t42:rate:42:{stars}" for stars in range(1, 6)])
         self.assertIn(f"<@{handler}>", dm.send.await_args.kwargs["embed"].fields[0].value)
         self.assertEqual(saved["review"]["inviteMessage"], "940")
+        self.assertEqual(saved["review"]["channelInviteMessage"], "950")
+        self.assertTrue(ratings.send.await_args.kwargs["view"].is_persistent())
 
-        wrong = ctx(STAFF, guild=None)
+        wrong = ctx(STAFF, channel=RATINGS)
         wrong.client = SimpleNamespace(get_cog=lambda _: restarted)
         await TicketReviewButton("42", 4).callback(wrong)
         wrong.response.send_modal.assert_not_awaited()
@@ -170,7 +174,10 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
             "Somente quem abriu o ticket pode avaliar o atendimento.", ephemeral=True,
         )
 
-        interaction = ctx(OWNER, guild=None)
+        misplaced = ctx(OWNER, channel=123)
+        with self.assertRaisesRegex(CharacterError, "canal de avaliações"):
+            await restarted.review_form(misplaced, "42", 4)
+        interaction = ctx(OWNER, channel=RATINGS)
         interaction.client = wrong.client
         await TicketReviewButton("42", 4).callback(interaction)
         form = interaction.response.send_modal.await_args.args[0]
@@ -185,9 +192,12 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
 
         await restarted.process_reviews()
         await restarted.process_reviews()
-        restarted.channel.assert_awaited_once_with(RATINGS)
+        self.assertEqual([args.args for args in restarted.channel.await_args_list], [(RATINGS,), (RATINGS,)])
         ratings.send.assert_awaited_once()
-        card = ratings.send.await_args.kwargs["embed"]
+        ratings.get_partial_message.assert_called_once_with(950)
+        edit.assert_awaited_once()
+        self.assertIsNone(edit.await_args.kwargs["view"])
+        card = edit.await_args.kwargs["embed"]
         self.assertEqual([field.value for field in card.fields],
                          [f"<@{handler}>", "⭐⭐⭐⭐ **4/5**", "Orientação clara."])
         self.assertEqual(saved["review"]["message"], "950")
@@ -199,11 +209,26 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
             side_effect=discord.Forbidden(Mock(status=403), "Cannot send messages to this user"),
         ))
         self.cog.bot = SimpleNamespace(get_user=lambda _: owner)
+        async def no_history(**kwargs):
+            for message in ():
+                yield message
+
+        ratings = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=950)))
+        self.cog.channel = AsyncMock(return_value=ratings)
         with self.assertLogs("GBRP", level="WARNING"):
             await self.cog.process_reviews()
         saved = get_ticket(self.state, "42")
         self.assertEqual(saved["state"], "closed")
         self.assertEqual(saved["review"]["invite"], "undeliverable")
+        self.assertEqual(saved["review"]["channelInviteMessage"], "950")
         self.assertFalse(list(pending_reviews(self.state, saved["closedAt"])))
         with self.assertRaisesRegex(CharacterError, "1 a 5"):
             save_review(self.state, "42", OWNER, 6, "Nota fora da escala")
+
+    async def test_review_previously_blocked_in_dm_is_published_in_ratings_channel(self):
+        row = schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        await self.cog.complete_closure(row)
+        saved = get_ticket(self.state, "42")
+        saved["review"]["invite"] = "undeliverable"
+        self.assertEqual([(record["id"], step) for record, step in pending_reviews(self.state, saved["closedAt"])],
+                         [("42", "channel")])

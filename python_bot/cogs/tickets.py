@@ -114,13 +114,16 @@ def save_review(state, ticket_id, reviewer, stars, reason):
 def pending_reviews(state, now):
     for row in tickets(state)["items"].values():
         review = row.get("review")
-        if row["state"] != "closed" or not review or review.get("retryAt", 0) > now:
+        if row["state"] != "closed" or not review:
             continue
         if "stars" in review:
-            if not review.get("message"):
+            if not review.get("message") and review.get("retryAt", 0) <= now:
                 yield row, "result"
-        elif review.get("invite") == "pending":
-            yield row, "invite"
+        else:
+            if not review.get("channelInviteMessage") and review.get("channelRetryAt", 0) <= now:
+                yield row, "channel"
+            if review.get("invite") == "pending" and review.get("retryAt", 0) <= now:
+                yield row, "invite"
 
 
 def review_card(row, *, result=False):
@@ -129,7 +132,7 @@ def review_card(row, *, result=False):
         title="⭐ Avaliação registrada" if result else "⭐ Como foi seu atendimento?",
         description=("O solicitante enviou uma avaliação para este atendimento." if result else
                      "Seu ticket foi encerrado. Escolha de **1 a 5 estrelas** e conte o motivo da sua nota. "
-                     "Sua resposta será registrada no canal de avaliações da equipe."),
+                     f"Somente quem abriu o ticket pode responder. A avaliação será publicada em <#{RATINGS}>."),
         colour=ACCENTS["success"] if result else ACCENTS["warning"],
     )
     card.add_field(name="🛡️ Atendente avaliado", value=f"<@{row['reviewHandler']}>")
@@ -575,13 +578,15 @@ class Tickets(commands.Cog):
             self.reviews_changed.set()
 
     async def review_form(self, interaction, ticket_id, stars):
-        if interaction.guild_id is not None:
-            raise CharacterError("Use o convite que o bot enviou por mensagem direta.")
+        def check_channel(i):
+            if i.guild_id is not None and (i.guild_id != GUILD_ID or i.channel_id != RATINGS):
+                raise CharacterError("Use o convite no canal de avaliações ou na DM do bot.")
+
+        check_channel(interaction)
         row = staff_review(await self.store.read(), ticket_id, interaction.user.id)
 
         async def submit(i, fields):
-            if i.guild_id is not None:
-                raise CharacterError("A avaliação deve ser enviada pela mensagem direta do bot.")
+            check_channel(i)
             reviewed = await self.store.update(lambda state: save_review(
                 state, ticket_id, i.user.id, stars, fields["motivo"],
             ))
@@ -597,13 +602,24 @@ class Tickets(commands.Cog):
     async def send_review_notice(self, row, kind):
         result = kind == "result"
         try:
-            if result:
+            if kind != "invite":
                 channel = await self.channel(RATINGS)
             else:
                 user_id = int(row["owner"])
                 owner = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
                 channel = owner.dm_channel or await owner.create_dm()
             card = review_card(row, result=result)
+            if kind == "channel":
+                card.set_footer(text=f"{COMMUNITY} • Convite de avaliação {protocol(row)}")
+            if result and (invite_id := row["review"].get("channelInviteMessage")):
+                message = channel.get_partial_message(int(invite_id))
+                try:
+                    await message.edit(embed=card, view=None, allowed_mentions=discord.AllowedMentions.none())
+                except discord.NotFound:
+                    pass
+                else:
+                    await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(message=invite_id))
+                    return
             start = row["review"]["submittedAt"] if result else row["closedAt"]
             after = datetime.fromtimestamp((start - 5000) / 1000, timezone.utc)
             # Reuse a notification sent before an interrupted database write.
@@ -623,14 +639,18 @@ class Tickets(commands.Cog):
                     nonce=f"rt:{kind}:{row['id']}",
                 )
         except (discord.Forbidden, discord.NotFound):
-            if result:
+            if kind != "invite":
                 raise
             await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(
                 invite="undeliverable",
             ))
             LOG.warning("[TICKETS] DM de avaliação indisponível | ticket=%s", protocol(row))
             return
-        fields = {"message": str(message.id)} if result else {"invite": "sent", "inviteMessage": str(message.id)}
+        fields = {
+            "result": {"message": str(message.id)},
+            "channel": {"channelInviteMessage": str(message.id)},
+            "invite": {"invite": "sent", "inviteMessage": str(message.id)},
+        }[kind]
         await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(fields))
 
     async def process_reviews(self):
@@ -640,8 +660,9 @@ class Tickets(commands.Cog):
                 await self.send_review_notice(row, kind)
             except Exception:
                 LOG.exception("[TICKETS] Falha ao enviar avaliação %s | etapa=%s", protocol(row), kind)
+                retry_field = "channelRetryAt" if kind == "channel" else "retryAt"
                 await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(
-                    retryAt=timestamp() + REVIEW_RETRY_MS,
+                    {retry_field: timestamp() + REVIEW_RETRY_MS},
                 ))
 
     async def run_reviews(self):
