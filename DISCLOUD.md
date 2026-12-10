@@ -57,6 +57,13 @@ O ZIP do bot usa `main.py`, `python_bot/`, `requirements.txt` e
 `discloud.config`. Não inclua `dados.json`, tokens ou a pasta
 `migration/` no pacote do bot.
 
+O comando `$ler`, exclusivo do DEV, usa o Tesseract para transcrever
+imagens anexadas ou enviadas em mensagens respondidas. O rebuild da
+Discloud instala o OCR por `APT=tesseract`. Mantenha os modelos
+em português e inglês dentro de `python_bot/ocr_data/`.
+Os arquivos vêm do [tessdata_fast 4.1.0](https://github.com/tesseract-ocr/tessdata_fast/tree/4.1.0),
+sob a licença Apache 2.0 incluída nessa pasta.
+
 ## Testes locais
 
 ```sh
