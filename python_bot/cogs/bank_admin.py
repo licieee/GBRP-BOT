@@ -4,7 +4,7 @@ import re
 
 import discord
 
-from .bank_markets import PRODUCTS, WEEK, basis_points, integer, markets, new_coin, portfolio
+from .bank_markets import DAY, PRODUCTS, WEEK, basis_points, integer, markets, new_coin, portfolio
 from .bank_operations import (
     CONVERTING, LEVELS, cancel_conversion, close_account, company_for, decide_dividend, delist,
     has_dividends, list_asset, pay_salary, register_company, salary_cycle,
@@ -62,20 +62,20 @@ class AdminBank:
             "**Inteligência:** comunicados em gerenciamento individual. Logs no canal de auditoria."
         ), roles=ECON_ADMIN, footer="Equipe administrativa • Gramado Brasil Roleplay • Logs obrigatórios")
         for row in (
-            (("Publicar banco", self.publish_bank, PRIMARY), ("Ver empresas", self.companies, PRIMARY),
-             ("Consultar contas", self.staff_accounts, PRIMARY)),
-            (("Pagar assalto RP", self.faction_rewards(), PRIMARY), ("Adicionar dinheiro", self.adjust_form(True), SUCCESS),
-             ("Remover conta", lambda j: self.staff_accounts(j, closing=True), DANGER)),
-            (("Gerenciar comunicados", self.bank_notices, PRIMARY), ("Atualizar painel", self.staff, discord.ButtonStyle.secondary)),
-            (("Gerenciar investimentos", self.staff_markets, PRIMARY), ("Gerenciar salários", self.staff_salary, PRIMARY),
-             ("Gerenciar cassino", self.staff_casino, PRIMARY)),
-            (("Debitar dinheiro", self.adjust_form(False), DANGER),
-             ("Carteiras de facção", lambda j: self.staff_accounts(j, faction=True), PRIMARY),
-             ("Configurar canais e taxa RP", self.channel_form(), PRIMARY)),
+            (("Publicar banco", "🏦", self.publish_bank, PRIMARY), ("Ver empresas", "🏢", self.companies, PRIMARY),
+             ("Consultar contas", "🔎", self.staff_accounts, PRIMARY)),
+            (("Pagar assalto RP", "🎭", self.faction_rewards(), PRIMARY), ("Adicionar dinheiro", "➕", self.adjust_form(True), SUCCESS),
+             ("Remover conta", "🗄️", lambda j: self.staff_accounts(j, closing=True), DANGER)),
+            (("Gerenciar comunicados", "📢", self.bank_notices, PRIMARY), ("Atualizar painel", "🔄", self.staff, discord.ButtonStyle.secondary)),
+            (("Gerenciar investimentos", "📈", self.staff_markets, PRIMARY), ("Gerenciar salários", "💵", self.staff_salary, PRIMARY),
+             ("Gerenciar cassino", "🎰", self.staff_casino, PRIMARY)),
+            (("Debitar dinheiro", "➖", self.adjust_form(False), DANGER),
+             ("Carteiras de facção", "💼", lambda j: self.staff_accounts(j, faction=True), PRIMARY),
+             ("Configurar canais e taxa RP", "⚙️", self.channel_form(), PRIMARY)),
         ):
             card.new_row()
-            for label, action, style in row:
-                card.button(label, action, style=style)
+            for label, icon, action, style in row:
+                card.button(label, action, emoji=icon, style=style)
         await present(i, card, edit=True)
 
     async def staff_accounts(self, i, page=0, faction=False, *, closing=False):
@@ -357,7 +357,7 @@ class AdminBank:
             f"## Ativos BVG\n" + ("\n".join(lines) or "Nenhum ativo listado.") + f"\n-# Página {page+1}/{last+1}"
         ), roles=ECON_ADMIN)
         for label, action, icon in (
-            ("Taxas", self.rates_form(), "⚙️"), ("Gerenciar moedas", self.staff_coins, "🪙"),
+            ("Configurar taxas", self.rates_form(), "⚙️"), ("Gerenciar moedas", self.staff_coins, "🪙"),
             ("Listar ativo BVG", self.list_asset_form(), "➕"), ("Configurar ativo", self.asset_form(), "📈"),
             ("Dividendos pendentes", self.staff_dividends, "💵"), ("Consultar carteiras", self.staff_accounts, "🔍"),
         ):
@@ -387,14 +387,20 @@ class AdminBank:
             product = fields["produto"].upper()
             rate = basis_points(fields["taxa"])
             z = markets(e)
-            if product == "CRIPTO":
-                z["fee"] = rate
+            if product in {"CRIPTO", "TRANSF"}:
+                key = "fee" if product == "CRIPTO" else "transferFee"
+                previous = z.get(key, 0)
+                z[key] = rate
             elif product in PRODUCTS:
+                previous = z["taxas"][product]
                 z["taxas"][product] = rate
             else:
-                raise CharacterError("Use POUP, CDB, LCI, LCA, TES ou CRIPTO.")
-        return self.admin_form("Configurar taxa", (("produto", "Produto ou CRIPTO", 6, 3),
-                                                 ("taxa", "Taxa percentual (até 10%)", 7, 1)), apply, back=self.staff_markets)
+                raise CharacterError("Use POUP, CDB, LCI, LCA, TES, CRIPTO ou TRANSF.")
+            return ledger(e, "configuracao_admin", str(i.user.id), 0, produto=product,
+                          taxaAnterior=previous, taxaAtual=rate, motivo=fields["motivo"])
+        return self.admin_form("Configurar taxa", (("produto", "Produto, CRIPTO ou TRANSF", 6, 3),
+                                                 ("taxa", "Taxa percentual (até 10%)", 7, 1),
+                                                 ("motivo", "Justificativa", 250, 5)), apply, back=self.staff_markets)
 
     def list_asset_form(self):
         def change(i, state, e, f):
@@ -411,17 +417,24 @@ class AdminBank:
             a = e["ativos"].get(ticker)
             if not a:
                 raise CharacterError("Ativo não encontrado.")
+            previous = {key: a.get(key) for key in ("suspenso", "dividendoAutomatico", "intervaloDivMs", "proximoDiv")}
             if action == "deslistar":
                 delist(e, ticker)
-            elif action == "dividendo":
-                a.update(dividendoAutomatico=0 if f["valor"] == "0" else cents(f["valor"]), proximoDiv=timestamp()+WEEK)
+            elif action in {"dividendo", "diario"}:
+                interval = DAY if action == "diario" else WEEK
+                a.update(dividendoAutomatico=0 if f["valor"] == "0" else cents(f["valor"]),
+                         intervaloDivMs=interval, proximoDiv=timestamp()+interval)
             elif action in {"suspender", "reativar"}:
                 a["suspenso"] = action == "suspender"
+                a["motivoSuspensao"] = f["motivo"] if a["suspenso"] else None
             else:
-                raise CharacterError("Use suspender, reativar, deslistar ou dividendo.")
+                raise CharacterError("Use suspender, reativar, deslistar, dividendo ou diario.")
+            current = {key: a.get(key) for key in previous} if action != "deslistar" else None
+            return ledger(e, "configuracao_bvg", str(i.user.id), 0, ticker=ticker,
+                          acao=action, antes=previous, depois=current, motivo=f["motivo"])
         return self.admin_form("Configurar ativo BVG", (
-            ("ticker", "Ticker", 8, 3), ("acao", "Suspender, reativar, deslistar ou dividendo", 12, 8),
-            ("valor", "Dividendo semanal em R$ ou 0", 25, 1), ("motivo", "Justificativa", 250, 5),
+            ("ticker", "Ticker", 8, 3), ("acao", "Suspender/reativar/deslistar/dividendo/diario", 12, 6),
+            ("valor", "Dividendo em R$ ou 0", 25, 1), ("motivo", "Justificativa", 250, 5),
         ), change, back=self.staff_markets)
 
     async def staff_coins(self, i, page=0):

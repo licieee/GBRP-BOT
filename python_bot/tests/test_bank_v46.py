@@ -9,7 +9,7 @@ import discord
 
 from python_bot.cogs.bank_hub import BankHub, initialize
 from python_bot.cogs.bank_markets import (
-    DAY, apply_fixed, fixed_value, markets, portfolio, redemption_value, trade_coin, trade_shares, update_quotes,
+    DAY, apply_fixed, cancel_order, fixed_value, market_move, markets, place_order, portfolio, redeem_fixed, redemption_value, trade_coin, trade_shares, update_quotes,
 )
 from python_bot.cogs.bank_operations import (
     close_account, decide_dividend, list_asset, pay_fine, pay_salary, register_company,
@@ -60,6 +60,7 @@ class BankTransactions(unittest.TestCase):
     def test_fixed_compounds_at_contract_rate_and_waits_for_unlock(self):
         tx = apply_fixed(self.e, A, self.number, "CDB", 7, 50_000, 50, self.now)
         p = markets(self.e)["renda"][tx["aplicacao"]]
+        markets(self.e)["taxas"]["CDB"] = 90
         self.assertEqual(fixed_value(p, self.now+DAY), 50_250)
         self.assertEqual(redemption_value(p, self.now+DAY), 50_000)
         mature = 50_000 * 10_050**7 // 10_000**7
@@ -95,12 +96,65 @@ class BankTransactions(unittest.TestCase):
         tick(self.state, self.now)
         self.assertEqual(self.b["saldo"], 198_200)
 
+    def test_original_market_probabilities(self):
+        for threshold, expected in ((55, (55, 40, 5)), (57, (57, 38, 5))):
+            results = []
+            for roll in range(100):
+                rolls = iter((roll, 99))
+                rng = SimpleNamespace(randrange=lambda _: next(rolls), randint=lambda lo, hi: hi)
+                results.append(market_move(10_000, 10_000, threshold, 35, 0, rng))
+            self.assertEqual(tuple(sum((value > 0, value < 0, value == 0)[i] for value in results)
+                                   for i in range(3)), expected)
+
+    def test_orders_match_partially_cancel_and_expire_without_reusing_reserves(self):
+        company = register_company(self.e, A, "Comercio", "Lojas", "media")
+        list_asset(self.e, company["id"], "BVG3", 10, 1000, 5000)
+        asset = self.e["ativos"]["BVG3"]
+        asset["ultima"] = self.now + 2 * DAY
+        buy = place_order(self.e, B, self.b["numero"], "BVG3", "compra", 4, 930, "1D", self.now)["ordem"]
+        sell = place_order(self.e, A, self.number, "BVG3", "venda", 2, 900, "7D", self.now + 1)["ordem"]
+        with self.assertRaisesRegex(CharacterError, "livre"):
+            trade_shares(self.e, A, self.number, "BVG3", False, 4, 1000)
+        tick(self.state, self.now + 1)
+        self.assertEqual(self.e["ordens"][sell]["status"], "executada")
+        self.assertEqual(self.e["ordens"][buy]["resto"], 2)
+        self.assertEqual(self.b["reservado"], 1860)
+        self.assertEqual(self.b["saldo"], 198140)
+        self.assertEqual(self.e["contas"][A]["saldo"] + self.b["saldo"], 400000)
+        tick(self.state, self.now + 2)
+        self.assertEqual(self.b["saldo"], 198140)
+        cancel_order(self.e, B, self.b["numero"], buy)
+        self.assertEqual(self.b["reservado"], 0)
+        expiring = place_order(self.e, B, self.b["numero"], "BVG3", "compra", 1, 800, "1D", self.now)["ordem"]
+        indefinite = place_order(self.e, B, self.b["numero"], "BVG3", "compra", 1, 800, "ATC", self.now)["ordem"]
+        restored = deepcopy(self.state)
+        tick(restored, self.now + DAY)
+        tick(restored, self.now + DAY)
+        rebuilt = economy(restored)
+        self.assertEqual(rebuilt["ordens"][expiring]["status"], "expirada")
+        self.assertEqual(rebuilt["ordens"][indefinite]["status"], "aberta")
+        self.assertEqual(rebuilt["contas"][B]["reservado"], 800)
+
+    def test_legacy_orders_are_preserved_and_account_rg_is_revalidated(self):
+        company = register_company(self.e, A, "Comercio", "Lojas", "media")
+        list_asset(self.e, company["id"], "BVG3", 10, 1000, 5000)
+        order_id = place_order(self.e, B, self.b["numero"], "BVG3", "compra", 2, 1000, "ATC", self.now)["ordem"]
+        self.state["rgs"][B]["numero"] = "SUBSTITUIDO"
+        tick(self.state, self.now)
+        self.assertEqual(self.e["ordens"][order_id]["resto"], 2)
+        self.state["rgs"][B]["numero"] = "RG2"
+        self.e["ordens"][order_id].pop("ordemPython")
+        tick(self.state, self.now)
+        self.assertEqual(self.e["ordens"][order_id]["resto"], 2)
+        cancel_order(self.e, B, self.b["numero"], order_id)
+        self.assertEqual(self.b["reservado"], 0)
+
     def test_window_limits_quotes_in_both_directions(self):
         c = register_company(self.e, A, "Comercio", "Lojas", "media")
         list_asset(self.e, c["id"], "BVG3", 100, 10_000, 5000)
         asset = self.e["ativos"]["BVG3"]
         anchor = asset["ultima"]
-        for direction in (0, 99):
+        for direction in (0, 94):
             asset.update(preco=10_000, ultima=anchor, v43Quotes=[dict(em=anchor, preco=10_000)])
             rng = SimpleNamespace(randrange=lambda _: direction, randint=lambda low, high: high)
             for n in range(1, 7):
@@ -108,11 +162,65 @@ class BankTransactions(unittest.TestCase):
             self.assertTrue(9500 <= asset["preco"] <= 10_500)
             self.assertNotEqual(asset["preco"], 10_000)
 
+    def test_bank_quotes_reach_without_crossing_the_rolling_window_boundary(self):
+        c = register_company(self.e, A, "Comercio", "Lojas", "media")
+        list_asset(self.e, c["id"], "BVG3", 100, 10_000, 5000)
+        asset = self.e["ativos"]["BVG3"]
+        for previous, roll, expected in ((10_495, 0, 10_500), (9_505, 70, 9_500)):
+            asset.update(preco=previous, ultima=self.now, v43Anchor=previous,
+                         v43Quotes=[dict(em=self.now - 300_000, preco=10_000), dict(em=self.now, preco=previous)])
+            rolls = iter((roll, 0))
+            coins = markets(self.e)["coins"]
+            for coin in coins.values():
+                coin["ultima"] = self.now + DAY
+            rng = SimpleNamespace(randrange=lambda _: next(rolls), randint=lambda lo, hi: hi)
+            update_quotes(self.e, self.now + 300_000, rng)
+            self.assertEqual(asset["preco"], expected)
+
+    def test_early_redemption_and_savings_have_different_rules(self):
+        fixed = apply_fixed(self.e, A, self.number, "LCI", 15, 10_000, 40, self.now)
+        savings = apply_fixed(self.e, A, self.number, "POUP", 0, 10_000, 30, self.now)
+        early = redeem_fixed(self.e, A, self.number, fixed["aplicacao"], self.now + DAY)
+        liquid = redeem_fixed(self.e, A, self.number, savings["aplicacao"], self.now + DAY)
+        self.assertEqual((early["valor"], early["rendimento"]), (10_000, 0))
+        self.assertEqual((liquid["valor"], liquid["rendimento"]), (10_030, 30))
+        with self.assertRaises(CharacterError):
+            redeem_fixed(self.e, A, self.number, savings["aplicacao"], self.now + DAY)
+
+    def test_dividend_preserves_record_date_while_payment_is_pending(self):
+        c = register_company(self.e, A, "Comercio", "Lojas", "media")
+        c["saldo"] = 1_000
+        list_asset(self.e, c["id"], "BVG3", 10, 1000, 5000)
+        trade_shares(self.e, B, self.b["numero"], "BVG3", True, 5, 1000)
+        row = request_dividend(self.e, c["id"], 1_000, A)
+        decide_dividend(self.e, row["id"], True, A)
+        self.b["judicialBlock"] = {"active": True}
+        tick(self.state, self.now)
+        self.assertEqual(row["dataBase"], self.now)
+        self.assertEqual(row["status"], "agendado")
+        restored = deepcopy(self.state)
+        e = economy(restored)
+        receiver = e["contas"][B]
+        receiver["judicialBlock"]["active"] = False
+        quote = e["ativos"]["BVG3"]["preco"]
+        trade_shares(e, B, receiver["numero"], "BVG3", False, 2, quote)
+        before = receiver["saldo"]
+        tick(restored, self.now + 1)
+        tick(restored, self.now + 1)
+        self.assertEqual(receiver["saldo"], before + 500)
+        self.assertEqual(e["pendencias"][row["id"]]["status"], "distribuido")
+
     def test_crypto_uses_six_decimals_and_never_uses_a_reopened_destination(self):
         z = markets(self.e)
         price = z["coins"]["GRC"]["preco"]
         trade_coin(self.e, A, self.number, "GRC", "compra", 1_250_100, price, 50)
-        trade_coin(self.e, A, self.number, "GRC", "transferencia", 500_000, price, 50, (B, self.b["numero"]))
+        after_buy = self.e["contas"][A]["saldo"]
+        with self.assertRaisesRegex(CharacterError, "destino"):
+            trade_coin(self.e, A, self.number, "GRC", "transferencia", 500_000, price, 0,
+                       (SECOND, self.e["contas"][SECOND]["numero"]))
+        receipt = trade_coin(self.e, A, self.number, "GRC", "transferencia", 500_000, price, 0, (B, self.b["numero"]))
+        self.assertEqual(receipt["taxa"], 0)
+        self.assertEqual(self.e["contas"][A]["saldo"], after_buy)
         self.assertEqual(z["wallets"][A]["GRC"]["q"], 750_100)
         self.assertEqual(z["wallets"][B]["GRC"]["q"], 500_000)
         with self.assertRaises(CharacterError):
@@ -121,7 +229,7 @@ class BankTransactions(unittest.TestCase):
         close_account(self.state, B, old, A, "Teste de encerramento")
         current = open_account(self.state, B, "RG2")
         with self.assertRaises(CharacterError):
-            trade_coin(self.e, A, self.number, "GRC", "transferencia", 1_000, price, 50, (B, old))
+            trade_coin(self.e, A, self.number, "GRC", "transferencia", 1_000, price, 0, (B, old))
         self.assertEqual(current["saldo"], 200_000)
         self.assertEqual([r["tipo"] for r in bank_history(self.e, B)], ["saldo_inicial"])
 
@@ -209,6 +317,48 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.hub.public_card().is_persistent())
         self.assertTrue(self.hub.public_view().is_persistent())
 
+    async def test_bank_home_matches_reference_button_rows_and_emojis(self):
+        i = self.interaction()
+        await self.hub.personal(i, A, self.number)
+        view = self.view(i)
+        self.validate(view)
+        rows = [row.children for row in view.children[0].children if isinstance(row, discord.ui.ActionRow)]
+        self.assertEqual([[(b.label, str(b.emoji)) for b in row] for row in rows], [
+            [("Transferir PIX", "💸"), ("Meu extrato", "📜"), ("Atualizar", "🔄")],
+            [("Investimentos", "📈"), ("Central de multas", "🚨"), ("Salários", "💵")],
+            [("Ranking financeiro", "🏆"), ("Trocar personagem", "🔄")],
+        ])
+
+    async def test_order_can_be_created_through_v2_buttons_and_form(self):
+        e = self.store.state["economia"]
+        company = register_company(e, B, "Comercio", "Lojas", "media")
+        list_asset(e, company["id"], "BVG3", 10, 1000, 5000)
+        async def click(view, label):
+            action = next(item for item in view.walk_children() if getattr(item, "label", None) == label)
+            i = self.interaction()
+            await action.callback(i)
+            return i
+
+        ctx = self.interaction()
+        await self.hub.stock(ctx, A, self.number)
+        orders = await click(self.view(ctx), "Minhas ordens")
+        book = await click(self.view(orders), "Ordem de compra")
+        selector = next(item for item in self.view(book).walk_children() if isinstance(item, discord.ui.Select))
+        selector._values = ["BVG3"]
+        modal_ctx = self.interaction()
+        await selector.callback(modal_ctx)
+        modal = modal_ctx.response.send_modal.await_args.args[0]
+        confirm = self.interaction()
+        await modal.callback(confirm, dict(quantidade="3", limite="9,00", prazo="7D"))
+        await click(self.view(confirm), "Confirmar")
+        order, = self.store.state["economia"]["ordens"].values()
+        self.assertEqual((order["uid"], order["prazo"], order["resto"]), (A, "7D", 3))
+        self.assertEqual(self.store.state["economia"]["contas"][A]["reservado"], 2700)
+        self.assertFalse(await self.view(book).interaction_check(SimpleNamespace(
+            guild_id=GUILD_ID, user=SimpleNamespace(id=OTHER, roles=[]),
+            response=SimpleNamespace(type=None, is_done=lambda: False, send_message=AsyncMock()), message=None,
+        )))
+
     async def test_original_pix_menu_and_statement_payload(self):
         ctx = self.interaction()
         await self.hub.pix_targets(ctx, A, self.number)
@@ -233,7 +383,7 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
 
     async def test_original_investment_sections_and_buttons(self):
         for method, colour, headings in (
-            (self.hub.fixed, 0x0759A1, ("## 💰 Meu patrimônio", "## 📋 Produtos disponíveis", "## 💼 Minhas aplicações")),
+            (self.hub.fixed, 0x248046, ("## 💰 Meu patrimônio", "## 📋 Produtos disponíveis", "## 💼 Minhas aplicações")),
             (self.hub.investments, 0x0759A1, ("## 💼 Meu patrimônio", "## 🏦 Aplicações bancárias", "## 🪙 Criptomoedas")),
         ):
             with self.subTest(function=method.__name__):

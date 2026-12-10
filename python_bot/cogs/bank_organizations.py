@@ -126,11 +126,11 @@ class OrganizationBank:
             "## Permissões\nMembros autorizados podem participar de operações RP. "
             "As permissões de PIX empresarial e gestão pertencem ao proprietário."
         ), colour=0x245A83, roles=ECON_ADMIN | {ENTREPRENEUR})
-        card.button("Adicionar membros", self.members_form(cid, operation="adicionar"), style=SUCCESS)
-        card.button("Remover membros", self.members_form(cid, operation="remover"), style=DANGER, disabled=not members)
+        card.button("Adicionar membros", self.members_form(cid, operation="adicionar"), emoji="➕", style=SUCCESS)
+        card.button("Remover membros", self.members_form(cid, operation="remover"), emoji="➖", style=DANGER, disabled=not members)
         card.new_row()
-        card.button("Outras empresas", self.companies)
-        card.button("Voltar", lambda j: self.company(j, cid))
+        card.button("Outras empresas", self.companies, emoji="🏢")
+        card.button("Voltar", lambda j: self.company(j, cid), emoji="↩️")
         await present(i, card, edit=True)
 
     def members_form(self, cid, *, operation=None):
@@ -168,18 +168,20 @@ class OrganizationBank:
     def dividend_form(self, cid):
         async def prepare(i, fields):
             amount = cents(fields["valor"])
+            hour = fields.get("horario")
 
             def create(actor, state):
                 e = economy(state)
                 self.company_permission(actor, e, cid, sensitive=True)
-                row = request_dividend(e, cid, amount, str(actor.user.id))
+                row = request_dividend(e, cid, amount, str(actor.user.id), hour=hour)
                 return ledger(e, "dividendo_solicitado", str(actor.user.id), 0, empresa=cid,
                               solicitacao=row["id"], motivo=f"Pedido de {funds(amount)}")
 
             await self.confirm(i, "Empresas RP", "Solicitar dividendos",
-                               f"Empresa `{cid}` • Distribuição `{funds(amount)}`. Aguardará aprovação da administração.",
+                               f"Empresa `{cid}` • Distribuição `{funds(amount)}` • Horário `{hour or 'após aprovação'}` (Brasília).",
                                create, back=lambda j: self.company(j, cid))
-        return self.form("Solicitar dividendos", (("valor", "Valor em R$", 25, 1),), prepare)
+        return self.form("Solicitar dividendos", (("valor", "Valor em R$", 25, 1),
+                                                  ("horario", "Horário de Brasília (HH:MM)", 5, 5)), prepare)
 
     async def faction_characters(self, i, *, choose=False):
         if not in_roles(i, {FACTION}):

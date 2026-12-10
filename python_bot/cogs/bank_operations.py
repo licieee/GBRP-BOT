@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from .bank_markets import DAY, TICK, WEEK, active_fixed, cancel_order, integer, markets, redeem_fixed, update_quotes
+from .bank_markets import DAY, TICK, WEEK, active_fixed, cancel_order, integer, markets, match_orders, redeem_fixed, update_quotes
 from .economy import (
     MAX_BALANCE, ZONE, account_for, available, company_status, credit, debit, economy,
     fines_for, identifier, ledger, locked,
@@ -86,7 +86,7 @@ def close_account(state, key, number, actor, reason):
     z = markets(e)
     now = timestamp()
     for order_id, order in e["ordens"].items():
-        if str(order.get("uid")) == key and order.get("status") == "aberta":
+        if str(order.get("uid")) == key and order.get("status") == "aberta" and str(order.get("conta", number)) == number:
             cancel_order(e, key, number, order_id)
     for pending in e["pendencias"].values():
         if pending.get("status") not in {"pendente", "preenchendo", "agendado"} or pending.get("tipo") == "dividendo":
@@ -217,7 +217,7 @@ def list_asset(e, cid, ticker, shares, price, float_bps):
     if not re.fullmatch(r"[A-Z][A-Z0-9]{2,7}", ticker):
         raise CharacterError("Use um ticker de 3 a 8 caracteres iniciado por uma letra.")
     integer(shares * price, 1, MAX_BALANCE)
-    offered = integer(shares * float_bps // 10_000, 1, shares - 1)
+    offered = integer(shares * integer(float_bps, 1, 7500) // 10_000, 1, shares - 1)
     owner = str(c["owner"])
     if owner not in e["contas"]:
         raise CharacterError("O proprietário precisa da conta bancária do primeiro personagem.")
@@ -228,13 +228,18 @@ def list_asset(e, cid, ticker, shares, price, float_bps):
     c["ticker"] = ticker
 
 
-def request_dividend(e, cid, amount, actor, *, automatic=False):
+def request_dividend(e, cid, amount, actor, *, automatic=False, hour=None):
     c = company_for(e, cid)
+    integer(amount, 1, MAX_BALANCE)
+    if hour is not None and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", hour):
+        raise CharacterError("Informe o horário de Brasília no formato HH:MM.")
     if not c.get("ticker") or company_status(c) != "ativa" or has_dividends(e, cid) or available(c) < amount:
         raise CharacterError("Empresa sem ativo, caixa disponível ou já com pedido em aberto.")
     code = identifier("DIV")
     row = dict(id=code, tipo="dividendo", empresa=cid, ticker=c["ticker"], valor=amount, uid=actor,
                status="agendado" if automatic else "pendente", criado=timestamp())
+    if hour is not None:
+        row["horario"] = hour
     if automatic:
         c["reservado"] = c.get("reservado", 0) + amount
     e["pendencias"][code] = row
@@ -250,7 +255,11 @@ def decide_dividend(e, code, approve, actor):
         if row["status"] != "pendente" or company_status(c) != "ativa" or available(c) < row["valor"]:
             raise CharacterError("Pedido já aprovado, ou caixa indisponível.")
         c["reservado"] = c.get("reservado", 0) + row["valor"]
-        row.update(status="agendado", aprovadoPor=actor, aprovadoEm=timestamp())
+        now = timestamp()
+        row.update(status="agendado", aprovadoPor=actor, aprovadoEm=now)
+        if row.get("horario"):
+            local = datetime.fromtimestamp(now / 1000, ZONE)
+            row.update(inicioDia=str(local.date()), esperarAmanha=local.strftime("%H:%M") > row["horario"])
     else:
         if row["status"] == "agendado":
             c["reservado"] = max(0, c.get("reservado", 0) - row["valor"])
@@ -260,15 +269,23 @@ def decide_dividend(e, code, approve, actor):
 
 def settle_dividend(e, row, now):
     c, asset = e["empresas"].get(row["empresa"]), e["ativos"].get(row["ticker"])
-    if not asset or company_status(c) != "ativa" or asset.get("suspenso") or row["valor"] > min(c["saldo"], c.get("reservado", 0)):
+    if not asset or company_status(c) != "ativa" or locked(c) or asset.get("suspenso") or row["valor"] > min(c["saldo"], c.get("reservado", 0)):
         return []
     if row.get("horario"):
         local = datetime.fromtimestamp(now / 1000, ZONE)
         if local.strftime("%H:%M") < row["horario"] or row.get("esperarAmanha") and str(local.date()) == row.get("inicioDia"):
             return []
     total = row["valor"]
-    eligible_holders = [(key, e["contas"][key], total * q // asset["total"])
-                        for key, q in asset.get("holders", {}).items() if key in e["contas"] and q > 0]
+    if "acionistasBase" not in row:
+        row.setdefault("dataBase", now)
+        row["acoesBase"] = asset["total"]
+        row["acionistasBase"] = {key: dict(conta=str(e["contas"][key]["numero"]), quantidade=q)
+                                for key, q in asset.get("holders", {}).items() if key in e["contas"] and q > 0}
+    eligible_holders = []
+    for key, position in row["acionistasBase"].items():
+        account = e["contas"].get(key)
+        if account and str(account["numero"]) == position["conta"]:
+            eligible_holders.append((key, account, total * position["quantidade"] // row["acoesBase"]))
     if any(amount and (locked(a) or a["saldo"] + amount > MAX_BALANCE) for _, a, amount in eligible_holders):
         return []
     paid = sum(amount for _, _, amount in eligible_holders)
@@ -392,6 +409,7 @@ def tick(state, now):
             a = e["contas"][key]
             if str(order.get("conta", a["numero"])) == str(a["numero"]):
                 receipts.append(cancel_order(e, key, str(a["numero"]), code, "expirada"))
+    receipts.extend(match_orders(state, e))
     for item in z["renda"].values():
         key = str(item["uid"])
         a = e["contas"].get(key)
@@ -408,7 +426,7 @@ def tick(state, now):
                 request_dividend(e, asset["empresa"], asset["dividendoAutomatico"], "sistema", automatic=True)
             except CharacterError:
                 continue
-            asset["proximoDiv"] = now + WEEK
+            asset["proximoDiv"] = now + (asset.get("intervaloDivMs") or WEEK)
     for row in e["pendencias"].values():
         if row.get("tipo") == "dividendo" and row.get("status") == "agendado":
             receipts.extend(settle_dividend(e, row, now))

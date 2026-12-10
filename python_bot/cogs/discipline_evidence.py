@@ -259,7 +259,7 @@ class EvidenceView(LoggedView):
     async def back(self, interaction, _):
         await self.change_view(interaction, reviewing=False)
 
-    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Cancelar", emoji="✖️", style=discord.ButtonStyle.danger)
     async def cancel(self, interaction, _):
         draft = self.draft
         await interaction.response.defer()

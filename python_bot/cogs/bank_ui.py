@@ -8,7 +8,8 @@ from ..runtime_logging import interaction_failure
 from .rg import CharacterError
 
 PALETTE = {
-    "Banrisul RP": 0x00569B, "Administração bancária": 0x244D86, "BVG": 0x12537C,
+    "Banrisul RP": 0x00569B, "Administração bancária": 0x244D86, "BVG": 0x0759A1,
+    "Aplicações bancárias": 0x248046, "Criptomoedas": 0xD49B27,
     "Empresas RP": 0x245A83, "Facções RP": 0x753B4A, "Cassino RP": 0xD4AF37,
 }
 SECONDARY = discord.ButtonStyle.secondary
