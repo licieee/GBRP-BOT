@@ -7,12 +7,12 @@ import discord
 from .bank_credits import StaffCredits
 from .bank_markets import DAY, PRODUCTS, WEEK, basis_points, integer, markets, new_coin, portfolio
 from .bank_operations import (
-    CONVERTING, LEVELS, cancel_conversion, close_account, company_for, decide_dividend, delist,
+    CONVERTING, cancel_conversion, close_account, company_for, decide_dividend, delist,
     has_dividends, list_asset, pay_salary, register_company, salary_cycle,
 )
 from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import (
-    BANK_OPEN, ECON_ADMIN, available, cents, company_status, debit, economy,
+    BANK_OPEN, ECON_ADMIN, account_for, available, cents, company_status, debit, economy,
     funds, in_roles, ledger, locked, statement_file,
 )
 from .rg import CharacterError, mention_character
@@ -70,7 +70,7 @@ class AdminBank(StaffCredits):
             (("Gerenciar comunicados", "📢", self.bank_notices, PRIMARY), ("Atualizar painel", "🔄", self.staff, discord.ButtonStyle.secondary)),
             (("Gerenciar investimentos", "📈", self.staff_markets, PRIMARY), ("Gerenciar salários", "💵", self.staff_salary, PRIMARY),
              ("Gerenciar cassino", "🎰", self.staff_casino, PRIMARY)),
-            (("Debitar dinheiro", "➖", self.debit_form(), DANGER),
+            (("Debitar dinheiro", "➖", self.debit_targets, DANGER),
              ("Carteiras de facção", "💼", lambda j: self.staff_accounts(j, faction=True), PRIMARY),
              ("Configurar canais e taxa RP", "⚙️", self.channel_form(), PRIMARY)),
         ):
@@ -79,13 +79,15 @@ class AdminBank(StaffCredits):
                 card.button(label, action, emoji=icon, style=style)
         await present(i, card, edit=True)
 
-    async def staff_accounts(self, i, page=0, faction=False, *, closing=False):
+    async def staff_accounts(self, i, page=0, faction=False, *, closing=False, owner=None):
         self.require(i, ECON_ADMIN)
         e = economy(await self.store.read())
         accounts = sorted(e["contas"].items(), key=lambda item: (str(item[1]["nome"]).casefold(), item[0]))
         if faction:
             accounts = [(k, a) for k, a in accounts if not a.get("carteiraFaccaoRemovidaEm")
                         and (a.get("sujo") or a.get("carteiraFaccaoAtivadaEm"))]
+        if owner is not None:
+            accounts = [(key, row) for key, row in accounts if owner_and_slot(key)[0] == owner]
         rows, page, last = paginate(accounts, page, 8)
         lines = [f"**{text_value(a['nome'])}** • {mention_character(key)} • `{a['numero']}`\n"
                  f"-# Personagem {owner_and_slot(key)[1]} • `{funds(a.get('sujo', 0) if faction else available(a))}`"
@@ -96,10 +98,13 @@ class AdminBank(StaffCredits):
         description = "Selecione a conta que deseja encerrar. Será exigida justificativa e confirmação." if closing else (
             "Selecione um titular para visualizar o saldo bancário e a carteira de facção, separadamente."
         )
+        if owner is not None:
+            description += f"\n**Membro selecionado** <@{owner}>"
         card = self.card(i, ADMIN, title,
                          f"**{len(accounts)} conta(s) aberta(s)** • Página {page + 1}/{last + 1}\n{description}\n\n"
                          + ("\n".join(lines) or "Nenhum jogador possui conta bancária cadastrada."),
                          roles=ECON_ADMIN, colour=0x244D86)
+        card.user_select(lambda j, member: self.staff_accounts(j, faction=faction, closing=closing, owner=member))
         if rows:
             choices = dict(rows)
 
@@ -112,7 +117,9 @@ class AdminBank(StaffCredits):
 
             card.select([(key, account["nome"], f"Conta {account['numero']} • Personagem {owner_and_slot(key)[1]} • RG {account['rg']}")
                          for key, account in rows], choose, placeholder="Escolha uma conta cadastrada")
-        navigation(card, lambda j, p: self.staff_accounts(j, p, faction, closing=closing), self.staff, page, last)
+        if owner is not None:
+            card.button("Todas as contas", lambda j: self.staff_accounts(j, faction=faction, closing=closing), emoji="👥")
+        navigation(card, lambda j, p: self.staff_accounts(j, p, faction, closing=closing, owner=owner), self.staff, page, last)
         await present(i, card, edit=True)
 
     async def inspect_account(self, i, key, number, faction=False):
@@ -166,54 +173,54 @@ class AdminBank(StaffCredits):
                    lambda j: self.staff_accounts(j, faction=faction))
         await present(i, card, edit=True)
 
-    def debit_form(self):
+    async def debit_targets(self, i):
+        async def choose(j, key, number, company):
+            await self.debit_form(key, number, company)(j)
+
+        await self.account_targets(i, ADMIN, "➖ Escolher conta para débito", choose, roles=ECON_ADMIN, back=self.staff)
+
+    def debit_form(self, key, number, company):
         title = "Débito administrativo"
 
         async def prepare(i, fields):
             amount, reason = cents(fields["valor"]), fields["motivo"]
-            snapshot = economy(await self.store.read())
-            target = fields["conta"].upper()
-            if target in snapshot["empresas"]:
-                row = company_for(snapshot, target)
-                company = True
-                key = target
-            else:
-                key, row = account_by_number(snapshot, target)
-                company = False
-            name = row["nome"]
+
+            def resolve(e):
+                if not company:
+                    return account_for(e, key, number)
+                row = company_for(e, key)
+                if str(row.get("numero", key)) != number or company_status(row) in {"interditada", "suspensa"}:
+                    raise CharacterError("Empresa indisponível para movimentação.")
+                return row
+
+            row = resolve(economy(await self.store.read()))
+            target = "Empresa" if company else mention_character(key)
 
             def adjust(actor, data):
                 e = economy(data)
-                current = company_for(e, key) if company else account_by_number(e, target)[1]
-                if company and company_status(current) in {"interditada", "suspensa"}:
-                    raise CharacterError("Empresa indisponível para movimentação.")
+                current = resolve(e)
                 debit(current, amount)
-                reference = {"empresa": key} if company else {"conta": str(current["numero"])}
+                reference = {"empresa": key, "nomeEmpresa": current["nome"]} if company else {"conta": number}
                 return ledger(e, "debito_admin", str(current["owner"]) if company else key,
                               -amount, **reference, admin=str(actor.user.id), motivo=reason)
 
-            await self.confirm(i, ADMIN, title, f"**{text_value(name)}** • `{target}` • `{funds(amount)}`\n"
+            await self.confirm(i, ADMIN, title, f"**{text_value(row['nome'])}** • {target} • `{funds(amount)}`\n"
                                f"**Motivo:** {text_value(reason, 250)}", adjust, roles=ECON_ADMIN,
-                               back=self.staff, destructive=True)
-        return self.form(title, (("conta", "Conta pessoal ou ID da empresa", 35, 1),
-                                 ("valor", "Valor em R$", 25, 1), ("motivo", "Justificativa", 250, 5)), prepare, roles=ECON_ADMIN)
+                               back=self.debit_targets, destructive=True)
+        return self.form(title, (("valor", "Valor em R$", 25, 1), ("motivo", "Justificativa", 250, 5)), prepare, roles=ECON_ADMIN)
 
-    def remove_account_form(self, *, target=None):
+    def remove_account_form(self, *, target):
         async def prepare(i, fields):
-            key, a = account_by_number(economy(await self.store.read()), target[1] if target else fields["conta"])
-            number, reason = str(a["numero"]), fields["motivo"]
-            if target and target != (key, number):
-                raise CharacterError("A conta selecionada mudou. Atualize o painel.")
+            key, number = target
+            reason = fields["motivo"]
+            a = account_for(economy(await self.store.read()), key, number)
             await self.confirm(i, ADMIN, "Encerrar conta pessoal",
                                f"**{text_value(a['nome'])}** • `{number}` • Saldo `{funds(a['saldo'])}`\n"
                                f"Saldos, posições e operações da conta serão encerrados. O RG e os recibos serão preservados.\n"
                                f"**Motivo:** {text_value(reason, 250)}",
                                lambda actor, state: close_account(state, key, number, str(actor.user.id), reason),
                                roles=ECON_ADMIN, back=self.staff, destructive=True, backup="encerramento de conta RP")
-        fields = [("motivo", "Motivo do encerramento", 250, 5)]
-        if not target:
-            fields.insert(0, ("conta", "Número da conta pessoal", 30, 1))
-        return self.form("Encerrar conta pessoal", fields, prepare, roles=ECON_ADMIN)
+        return self.form("Encerrar conta pessoal", (("motivo", "Motivo do encerramento", 250, 5),), prepare, roles=ECON_ADMIN)
 
     def remove_faction_form(self, key, number):
         async def prepare(i, fields):
@@ -239,42 +246,41 @@ class AdminBank(StaffCredits):
 
     def create_company(self):
         async def prepare(i, fields):
-            owner = member_id(fields["titular"])
+            owner = str(fields["titular"].id)
             await self.member_roles(i.guild, owner, required=True)
             name, sector = fields["nome"], fields["setor"]
-            level = fields["nivel"].casefold().replace("é", "e")
 
             def create(actor, state):
                 e = economy(state)
-                c = register_company(e, owner, name, sector, level)
-                return ledger(e, "empresa_cadastrada", owner, 0, empresa=c["id"], admin=str(actor.user.id))
+                c = register_company(e, owner, name, sector)
+                return ledger(e, "empresa_cadastrada", owner, 0, empresa=c["id"], nomeEmpresa=c["nome"], admin=str(actor.user.id))
+
+            async def check_owner(actor):
+                await self.member_roles(actor.guild, owner, required=True)
 
             await self.confirm(i, "Empresas RP", "Cadastrar empresa",
-                               f"**{text_value(name)}** • {text_value(sector)}\nTitular <@{owner}> • Nível {text_value(level)}",
-                               create, roles=ECON_ADMIN, back=self.companies)
-        return self.form("Cadastro empresarial", (
-            ("titular", "ID Discord do titular", 23, 15), ("nome", "Nome da empresa", 70, 3),
-            ("setor", "Setor", 45, 3), ("nivel", "Atividade: baixa, media ou alta", 5, 4),
-        ), prepare, roles=ECON_ADMIN)
+                               f"**{text_value(name)}** • {text_value(sector)}\nTitular <@{owner}>",
+                               create, roles=ECON_ADMIN, back=self.companies, preflight=check_owner)
+        return self.form("Cadastro empresarial", (("nome", "Nome da empresa", 70, 3), ("setor", "Setor", 45, 3)),
+                         prepare, roles=ECON_ADMIN, selects=(("titular", "Titular", discord.ui.UserSelect),))
 
     def edit_company(self, cid):
         async def change(i, fields):
-            level = fields["nivel"].casefold().replace("é", "e")
             status = fields["situacao"].casefold()
-            if level not in LEVELS or status not in {"ativa", "suspensa"}:
-                raise CharacterError("Informe atividade baixa, media ou alta e situação ativa ou suspensa.")
+            if status not in {"ativa", "suspensa"}:
+                raise CharacterError("Informe situação ativa ou suspensa.")
 
             def update(state):
                 e = economy(state)
                 company = company_for(e, cid)
-                company.update(atividadeRp=level, statusRp=status)
+                company["statusRp"] = status
                 return ledger(e, "empresa_configurada", str(company["owner"]), 0,
                               empresa=cid, motivo=fields["motivo"], admin=str(i.user.id))
             receipt = await self.store.update(update)
             await self.receipt(i, "Empresas RP", receipt, back=lambda j: self.company(j, cid))
             await self.audit_receipt(i, receipt)
         return self.form("Configurar empresa", (
-            ("nivel", "Atividade: baixa, media ou alta", 5, 4), ("situacao", "Situação: ativa ou suspensa", 8, 5),
+            ("situacao", "Situação: ativa ou suspensa", 8, 5),
             ("motivo", "Justificativa", 250, 5),
         ), change, roles=ECON_ADMIN)
 
@@ -468,7 +474,7 @@ class AdminBank(StaffCredits):
             cfg["inicio"] = salary_cycle(cfg, now) + WEEK
 
         async def manual(j, f):
-            uid = member_id(f["membro"])
+            uid = str(f["membro"].id)
             current_roles = await self.member_roles(j.guild, uid, required=True)
 
             async def refresh(actor):
@@ -499,8 +505,9 @@ class AdminBank(StaffCredits):
             ("estado", "Ativar ou pausar", 6, 5), ("dia", "Dia (0 domingo a 6 sábado)", 1, 1),
             ("hora", "Horário de Brasília (HH:MM)", 5, 5),
         ), schedule, back=self.staff_salary), emoji="🗓️")
-        card.button("Pagar manualmente", self.form("Pagar salário", (("membro", "ID Discord do membro", 23, 15),
-                                                                    ("motivo", "Justificativa", 250, 5)), manual, roles=ECON_ADMIN), emoji="💵")
+        card.button("Pagar manualmente", self.form("Pagar salário", (("motivo", "Justificativa", 250, 5),),
+                                                  manual, roles=ECON_ADMIN,
+                                                  selects=(("membro", "Membro", discord.ui.UserSelect),)), emoji="💵")
         card.button("Histórico da folha", salary_history, emoji="📜")
         navigation(card, self.staff_salary, self.staff, page, last)
         await present(i, card, edit=True)

@@ -97,6 +97,18 @@ class BankCard(discord.ui.LayoutView):
         menu.callback = select
         self.add_controls(menu, separate=True)
 
+    def user_select(self, action, *, placeholder="Selecione um membro do Discord"):
+        menu = discord.ui.UserSelect(placeholder=placeholder)
+
+        async def select(interaction):
+            member = menu.values[0]
+            if member.bot:
+                raise CharacterError("Selecione um membro do servidor.")
+            await action(interaction, member.id)
+
+        menu.callback = select
+        self.add_controls(menu, separate=True)
+
     async def interaction_check(self, interaction):
         if interaction.guild_id != GUILD_ID or interaction.user.id != self.owner:
             await notice(interaction, "Painel indisponível", "Abra seu próprio painel.")

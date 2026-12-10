@@ -16,9 +16,9 @@ from .bank_personal import PersonalBank
 from .bank_ui import BankCard, DANGER, NO_MENTIONS, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import (
     BANK_INTELLIGENCE, BANK_OPEN, BANK_QUOTES, ECON_ADMIN, ENTREPRENEUR, Form, cents, economy,
-    available, find_pix, funds, in_roles, ledger, locked, perform_pix, pix_destinations,
+    available, company_status, find_pix, funds, in_roles, ledger, locked, perform_pix, pix_destinations,
 )
-from .rg import CharacterError
+from .rg import CharacterError, mention_character
 from .rg_photo import owner_and_slot, timestamp
 
 DM_REJECTIONS = {50007: "DM indisponível para o usuário", 50278: "usuário sem servidor em comum com o bot"}
@@ -86,7 +86,7 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
         self.require(i, roles)
         return BankCard(i.user.id, section, title, body, guard=lambda j: roles is None or in_roles(j, roles), **options)
 
-    def form(self, title, fields, prepare, *, roles=None):
+    def form(self, title, fields, prepare, *, roles=None, selects=()):
         async def open_form(i):
             self.require(i, roles)
             owner = i.user.id
@@ -96,7 +96,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                 if j.user.id != owner:
                     raise CharacterError("Formulário de outro usuário.")
                 await prepare(j, values)
-            await i.response.send_modal(Form(title[:45], fields, on_submit))
+            controls = [(key, label, create()) for key, label, create in selects]
+            await i.response.send_modal(Form(title[:45], fields, on_submit, selects=controls))
         return open_form
 
     async def confirm(self, i, section, title, body, action, *, roles=None, back=None, destructive=False, backup=None,
@@ -164,6 +165,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
             body += f"\n**Empresa** {text_value(receipt['nomeEmpresa'])}"
         elif receipt.get("empresa"):
             body += f"\n**Empresa** `{receipt['empresa']}`"
+        if receipt.get("membro"):
+            body += f"\n**Membro** <@{receipt['membro']}>"
         if receipt.get("evento"):
             body += f"\n**Evento RP** `{receipt['evento']}`"
         if receipt.get("operacao"):
@@ -227,7 +230,43 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
             return set()
         return {str(role.id) for role in member.roles}
 
-    async def pix_targets(self, i, key, number, page=0, company=False, target_kind=None):
+    async def account_targets(self, i, section, title, choose, *, roles, back, business=False, owner=None, page=0):
+        self.require(i, roles)
+        e = economy(await self.store.read())
+        if business:
+            entries = [(key, row) for key, row in e["empresas"].items() if company_status(row) != "encerrada"]
+        else:
+            entries = [(key, row) for key, row in e["contas"].items() if owner is None or owner_and_slot(key)[0] == owner]
+        rows, page, last = paginate(sorted(entries, key=lambda pair: (str(pair[1]["nome"]).casefold(), pair[0])), page, 25)
+        details = "Selecione a empresa pelo nome." if business else (
+            f"**Membro selecionado** <@{owner}>\nEscolha a conta do personagem." if owner else
+            "Selecione o perfil do Discord ou escolha a conta na lista de personagens."
+        )
+        card = self.card(i, section, title,
+                         f"{details}\n**{len(entries)} conta(s)** • Página {page + 1}/{last + 1}", roles=roles)
+
+        async def show(j, *, target_business=business, member=None, index=0):
+            await self.account_targets(j, section, title, choose, roles=roles, back=back,
+                                       business=target_business, owner=member, page=index)
+
+        if not business:
+            card.user_select(lambda j, member: show(j, member=member))
+        if rows:
+            choices = dict(rows)
+
+            async def selected(j, key):
+                await choose(j, key, str(choices[key].get("numero", key)), business)
+
+            card.select([(key, row["nome"], row.get("setor") if business else f"Personagem {owner_and_slot(key)[1]}")
+                         for key, row in rows], selected, placeholder="Selecione a empresa" if business else "Selecione o personagem")
+        if owner is not None:
+            card.button("Todas as contas", show, emoji="👥")
+        card.button("Contas pessoais" if business else "Empresas", lambda j: show(j, target_business=not business),
+                    emoji="👤" if business else "🏢")
+        navigation(card, lambda j, p: show(j, member=owner, index=p), back, page, last)
+        await present(i, card, edit=True)
+
+    async def pix_targets(self, i, key, number, page=0, company=False, target_kind=None, *, owner=None):
         if company:
             self.require(i, ECON_ADMIN | {ENTREPRENEUR})
             e = economy(await self.store.read())
@@ -262,8 +301,9 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                     await self.notify(recipient, "💸 PIX recebido", receipt)
                     await self.notify(actor.user.id, "💸 PIX enviado", receipt)
 
+                beneficiary = "Empresa" if kind == "empresa" else mention_character(target)
                 await self.confirm(j, section, "Confirme a transferência",
-                                   f"**Beneficiário** {text_value(row['nome'])} • {'Empresa' if kind == 'empresa' else 'Conta pessoal'}\n"
+                                   f"**Beneficiário** {text_value(row['nome'])} • {beneficiary}\n"
                                    f"**Valor** `{funds(amount)}`\n**Descrição** {text_value(reason, 150)}",
                                    transfer, roles=roles, back=back, after=sent, personal=None if company else (key, number))
 
@@ -285,7 +325,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
         else:
             target_list = [(code, row) for kind, code, row in pix_destinations(e)
                            if kind == target_kind and code != key
-                           and (company or kind == "empresa" or owner_and_slot(code)[0] != i.user.id)]
+                           and (kind == "empresa" or ((company or owner_and_slot(code)[0] != i.user.id)
+                                                       and (owner is None or owner_and_slot(code)[0] == owner)))]
             target_list.sort(key=lambda pair: (str(pair[1]["nome"]).casefold(), pair[0]))
             rows, page, last = paginate(target_list, page, 25)
             business = target_kind == "empresa"
@@ -294,18 +335,23 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                     "Escolha o titular da conta abaixo. Depois, informe o valor e confirme a transferência.")
             if not rows:
                 body = balance + "\nNenhuma conta disponível para receber PIX."
+            if owner is not None:
+                body += f"\n**Membro selecionado** <@{owner}>"
             card = self.card(i, section, title, body, roles=roles)
             choices = dict(rows)
 
             async def choose(j, code):
                 await open_transfer(choices[code]["pix"])(j)
 
+            if not business:
+                card.user_select(lambda j, member: self.pix_targets(j, key, number, company=company,
+                                                                    target_kind="pessoa", owner=member))
             if rows:
                 card.select([(code, row["nome"], row.get("setor") if business else f"Conta {row['numero']}")
                              for code, row in rows], choose,
                             placeholder="Selecione a empresa" if business else "Selecione o destinatário")
             card.button("Digitar chave PIX", open_transfer(), emoji="🔑")
-            navigation(card, lambda j, p: self.pix_targets(j, key, number, p, company, target_kind),
+            navigation(card, lambda j, p: self.pix_targets(j, key, number, p, company, target_kind, owner=owner),
                        lambda j: self.pix_targets(j, key, number, company=company), page, last)
         await present(i, card, edit=True)
 

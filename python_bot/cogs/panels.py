@@ -113,13 +113,16 @@ class AdminView(LoggedView):
         if admin_level(interaction) < 4:
             return await respond(interaction, "A gestão de cargos exige nível administrativo 4.")
         async def change(i, fields):
-            if admin_level(i) < 4 or not fields["membro"].isdigit() or not fields["cargo"].isdigit():
-                raise CharacterError("Informe IDs válidos ou confira sua permissão.")
+            if admin_level(i) < 4:
+                raise CharacterError("A gestão de cargos exige nível administrativo 4.")
             if fields["acao"].casefold() not in {"adicionar", "remover"}:
                 raise CharacterError("Informe adicionar ou remover.")
             guild = i.guild
-            role = guild.get_role(int(fields["cargo"]))
-            target = await guild.fetch_member(int(fields["membro"]))
+            role = guild.get_role(fields["cargo"].id)
+            try:
+                target = await guild.fetch_member(fields["membro"].id)
+            except discord.NotFound:
+                raise CharacterError("Membro indisponível no servidor.") from None
             if (
                 not role or role.managed or role.id in LEVELS or role.is_default()
                 or role.permissions.administrator or role.permissions.manage_roles or role.permissions.manage_guild
@@ -135,9 +138,8 @@ class AdminView(LoggedView):
                      fields["acao"], i.user.id, target.id, role.id)
             await respond(i, "Cargo atualizado.")
         await interaction.response.send_modal(Form("Gerenciar cargo comum", (
-            ("membro", "ID do membro", 22, 15), ("cargo", "ID do cargo", 22, 15),
             ("acao", "Adicionar ou remover", 15, 7),
-        ), change))
+        ), change, selects=(("membro", "Membro", discord.ui.UserSelect()), ("cargo", "Cargo", discord.ui.RoleSelect()))))
 
     async def server_menu(self, interaction):
         await send_panel(

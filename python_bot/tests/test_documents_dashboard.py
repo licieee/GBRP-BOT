@@ -176,10 +176,10 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_permit_issue_and_status_change_register_audit(self):
         actor = self.interaction(HIGH_COMMAND_ROLE)
-        await self.cog.open_issue_form(actor)
+        await self.cog.open_issue_form(actor, target=(str(OWNER), "RG1"))
         issue = actor.response.send_modal.await_args.args[0]
         actor.response.is_done = lambda: True
-        values = {"titular": f"{OWNER} 1", "dias": "30", "motivo": "Fundamentação RP"}
+        values = {"dias": "30", "motivo": "Fundamentação RP"}
         with self.assertRaisesRegex(CharacterError, "Selecione um ou os dois modelos"):
             await issue.callback(actor, values)
         self.assertFalse(self.store.state["documentos"])

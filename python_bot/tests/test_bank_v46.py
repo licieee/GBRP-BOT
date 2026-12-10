@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import discord
+from discord.app_commands.namespace import ResolveKey
 
 from python_bot.cogs.bank_hub import BankHub, initialize
 from python_bot.cogs.bank_markets import (
@@ -16,7 +17,7 @@ from python_bot.cogs.bank_operations import (
     request_dividend, start_conversion, tick,
 )
 from python_bot.cogs.casino import begin
-from python_bot.cogs.economy import ECON_ADMIN, FACTION, MAX_BALANCE, ZONE, bank_history, economy, open_account, perform_pix
+from python_bot.cogs.economy import ECON_ADMIN, FACTION, JUDGES, MAX_BALANCE, ZONE, Economy, bank_history, economy, open_account, perform_pix
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.rg_photo import slot_key, timestamp
 from python_bot.config import GUILD_ID
@@ -374,6 +375,12 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         self.validate(list_panel)
         selector = next(item for item in list_panel.walk_children() if isinstance(item, discord.ui.Select))
         self.assertEqual([choice.value for choice in selector.options], [B])
+        member = self.control(recipient, discord.ui.UserSelect)
+        member._values = [SimpleNamespace(id=OTHER, bot=False)]
+        filtered = self.interaction()
+        await member.callback(filtered)
+        self.assertIn(f"<@{OTHER}>", self.card_text(filtered))
+        self.assertEqual([choice.value for choice in self.control(filtered, discord.ui.Select).options], [B])
         statement = self.interaction()
         await self.hub.personal_history(statement, A, self.number)
         payload = statement.response.send_message.await_args.kwargs
@@ -442,6 +449,92 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
     def card_text(self, i):
         return "\n".join(item.content for item in self.view(i).walk_children()
                          if isinstance(item, discord.ui.TextDisplay))
+
+    async def test_company_registration_uses_discord_member_and_keeps_activity_internal(self):
+        self.hub.member_roles = AsyncMock(return_value=set())
+        admin = self.interaction(201, ECON_ADMIN)
+        await self.hub.companies(admin)
+        await self.control(admin, discord.ui.Button, label="Cadastrar empresa").callback(admin)
+        modal = admin.response.send_modal.await_args.args[0]
+        self.assertEqual(list(modal.fields), ["nome", "setor"])
+        controls = modal.to_dict()["components"]
+        member = controls[0]["component"]
+        self.assertEqual(member["type"], discord.ComponentType.user_select.value)
+        member["values"] = [B]
+        controls[1]["component"]["value"] = "Transportadora"
+        controls[2]["component"]["value"] = "Logística"
+        await modal._scheduled_task(admin, controls, {ResolveKey.any_with(B): SimpleNamespace(id=OTHER)})
+        self.assertIn(f"<@{OTHER}>", self.card_text(admin))
+        await self.control(admin, discord.ui.Button, label="Confirmar").callback(admin)
+        company, = self.store.state["economia"]["empresas"].values()
+        self.assertEqual((company["owner"], company["atividadeRp"]), (B, "media"))
+
+        company["atividadeRp"] = "alta"
+        await self.hub.edit_company(company["id"])(admin)
+        edit = admin.response.send_modal.await_args.args[0]
+        self.assertEqual(list(edit.fields), ["situacao", "motivo"])
+        await edit.callback(admin, {"situacao": "suspensa", "motivo": "Teste RP"})
+        current = self.store.state["economia"]["empresas"][company["id"]]
+        self.assertEqual((current["statusRp"], current["atividadeRp"]), ("suspensa", "alta"))
+
+    async def test_company_can_select_members_and_remove_a_player_who_left_the_server(self):
+        company = register_company(self.store.state["economia"], A, "Transportadora", "Logística")
+        self.hub.member_roles = AsyncMock(return_value=set())
+        self.hub.bot = SimpleNamespace(get_user=lambda _: None)
+        admin = self.interaction(202, ECON_ADMIN)
+        admin.guild.get_member = lambda _: None
+        await self.hub.company_members(admin, company["id"])
+        await self.control(admin, discord.ui.Button, label="Adicionar membros").callback(admin)
+        add = admin.response.send_modal.await_args.args[0]
+        self.assertIsInstance(add.selects[0][2], discord.ui.UserSelect)
+        await add.callback(admin, {"membro": SimpleNamespace(id=OTHER)})
+        self.assertIn(f"<@{OTHER}>", self.card_text(admin))
+        current = self.store.state["economia"]["empresas"][company["id"]]
+        self.assertEqual(current["membros"], [B])
+        await self.hub.company_members(admin, company["id"])
+        await self.control(admin, discord.ui.Button, label="Remover membros").callback(admin)
+        remove = admin.response.send_modal.await_args.args[0]
+        self.assertEqual([option.value for option in remove.selects[0][2].options], [B])
+        await remove.callback(admin, {"membro": B})
+        self.assertFalse(self.store.state["economia"]["empresas"][company["id"]]["membros"])
+
+    async def test_admin_debit_binds_the_account_selected_under_a_discord_profile(self):
+        admin = self.interaction(203, ECON_ADMIN)
+        await self.hub.staff(admin)
+        await self.control(admin, discord.ui.Button, label="Debitar dinheiro").callback(admin)
+        menu = self.control(admin, discord.ui.UserSelect)
+        menu._values = [SimpleNamespace(id=OWNER, bot=False)]
+        await menu.callback(admin)
+        characters = self.control(admin, discord.ui.Select)
+        self.assertEqual([option.value for option in characters.options], [A, SECOND])
+        characters._values = [SECOND]
+        await characters.callback(admin)
+        modal = admin.response.send_modal.await_args.args[0]
+        self.assertEqual(list(modal.fields), ["valor", "motivo"])
+        await modal.callback(admin, {"valor": "3,01", "motivo": "Teste RP"})
+        self.assertIn(f"<@{OWNER}> (personagem 2)", self.card_text(admin))
+        await self.control(admin, discord.ui.Button, label="Confirmar").callback(admin)
+        balances = self.store.state["economia"]["contas"]
+        self.assertEqual((balances[A]["saldo"], balances[SECOND]["saldo"], balances[B]["saldo"]), (200000, 199699, 200000))
+
+    async def test_warrant_picker_records_the_chosen_character_account(self):
+        cog = Economy(None, self.store)
+        cog.hub, cog.audit = self.hub, AsyncMock()
+        judge = self.interaction(204, JUDGES)
+        await cog.warrant_form(judge)
+        members = self.control(judge, discord.ui.UserSelect)
+        members._values = [SimpleNamespace(id=OWNER, bot=False)]
+        await members.callback(judge)
+        select = self.control(judge, discord.ui.Select)
+        select._values = [SECOND]
+        await select.callback(judge)
+        modal = judge.response.send_modal.await_args.args[0]
+        self.assertEqual(set(modal.fields), {"numero", "periodo", "acesso", "motivo"})
+        await modal.callback(judge, {"numero": "2026-01", "periodo": "01/12/2026 a 10/12/2026",
+                                    "acesso": "PC 48", "motivo": "Fundamentação de teste RP"})
+        e = self.store.state["economia"]
+        warrant, = e["autorizacoesBancarias"].values()
+        self.assertEqual((warrant["alvo"], warrant["conta"]), (SECOND, e["contas"][SECOND]["numero"]))
 
     async def choose_credit_profiles(self, admin, slot):
         select = self.control(admin, discord.ui.UserSelect)

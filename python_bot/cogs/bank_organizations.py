@@ -1,5 +1,7 @@
 """Company accounts and the separate event-credit wallet."""
 
+import discord
+
 from ..presentation import display_time
 from .bank_operations import (
     CONVERTING, cancel_conversion, company_access, company_for, conversion_company_access, faction_suspended,
@@ -81,7 +83,7 @@ class OrganizationBank:
         members = [f"<@{uid}>" for uid in (c.get("membros") or [])[:25]]
         body = (f"**{text_value(c['nome'])}** • {text_value(c['setor'])}\n"
                 f"Titular <@{c['owner']}> • `{cid}`\n"
-                f"Situação **{status.capitalize()}** • Atividade **{c.get('atividadeRp', 'media')}**\n"
+                f"Situação **{status.capitalize()}**\n"
                 f"BVG `{c.get('ticker') or 'Não listada'}`\n"
                 f"**Membros autorizados ({len(members)}/25)**\n{' '.join(members) or '—'}")
         if financial:
@@ -126,44 +128,55 @@ class OrganizationBank:
             "## Permissões\nMembros autorizados podem participar de operações RP. "
             "As permissões de PIX empresarial e gestão pertencem ao proprietário."
         ), colour=0x245A83, roles=ECON_ADMIN | {ENTREPRENEUR})
-        card.button("Adicionar membros", self.members_form(cid, operation="adicionar"), emoji="➕", style=SUCCESS)
-        card.button("Remover membros", self.members_form(cid, operation="remover"), emoji="➖", style=DANGER, disabled=not members)
+        card.button("Adicionar membros", lambda j: self.open_company_member_form(j, cid, add=True), emoji="➕", style=SUCCESS)
+        card.button("Remover membros", lambda j: self.open_company_member_form(j, cid, add=False),
+                    emoji="➖", style=DANGER, disabled=not members)
         card.new_row()
         card.button("Outras empresas", self.companies, emoji="🏢")
         card.button("Voltar", lambda j: self.company(j, cid), emoji="↩️")
         await present(i, card, edit=True)
 
-    def members_form(self, cid, *, operation=None):
+    async def open_company_member_form(self, i, cid, *, add):
+        company = self.company_permission(i, economy(await self.store.read()), cid, sensitive=True)
+        if add:
+            select = discord.ui.UserSelect(placeholder="Selecione pelo perfil do Discord")
+        else:
+            options = []
+            for uid in map(str, (company.get("membros") or [])[:25]):
+                member = i.guild.get_member(int(uid)) or self.bot.get_user(int(uid))
+                name = member.display_name if member else f"Usuário {uid}"
+                options.append(discord.SelectOption(label=name[:100], value=uid,
+                                                    description=member.name if member else None))
+            if not options:
+                raise CharacterError("A empresa não tem membros cadastrados.")
+            select = discord.ui.Select(placeholder="Selecione um membro cadastrado", options=options)
+        action = "adicionar" if add else "remover"
+
         async def change(i, fields):
-            action = operation or fields["acao"].casefold()
-            uid = fields["membro"].removeprefix("<@").removeprefix("!").removesuffix(">")
-            if action not in {"adicionar", "remover"} or not uid.isascii() or not uid.isdigit() or not 15 <= len(uid) <= 20:
-                raise CharacterError("Informe adicionar ou remover e o ID de um membro do servidor.")
-            if action == "adicionar":
+            uid = str(fields["membro"].id) if add else fields["membro"]
+            if add:
                 await self.member_roles(i.guild, uid, required=True)
 
             def update(state):
                 e = economy(state)
                 row = self.company_permission(i, e, cid, sensitive=True)
                 members = list(map(str, row.get("membros") or ()))
-                if uid == str(row["owner"]) or (action == "adicionar" and (uid in members or len(members) >= 25)):
+                if uid == str(row["owner"]) or (add and (uid in members or len(members) >= 25)):
                     raise CharacterError("Membro já autorizado ou limite de 25 atingido.")
-                if action == "remover" and uid not in members:
+                if not add and uid not in members:
                     raise CharacterError("Membro não encontrado.")
-                if action == "adicionar":
+                if add:
                     members.append(uid)
                 else:
                     members.remove(uid)
                 row["membros"] = members
-                return ledger(e, "empresa_membro_" + action, str(i.user.id), 0, empresa=cid, membro=uid)
+                return ledger(e, "empresa_membro_" + action, str(i.user.id), 0, empresa=cid, nomeEmpresa=row["nome"], membro=uid)
             receipt = await self.store.update(update)
             await self.receipt(i, "Empresas RP", receipt, back=lambda j: self.company(j, cid))
             await self.audit_receipt(i, receipt)
 
-        fields = [("membro", "ID ou menção do membro", 30, 15)]
-        if not operation:
-            fields.insert(0, ("acao", "Adicionar ou remover", 15, 7))
-        return self.form("Gerenciar membros", fields, change, roles=ECON_ADMIN | {ENTREPRENEUR})
+        await self.form(f"{action.capitalize()} membro", (), change, roles=ECON_ADMIN | {ENTREPRENEUR},
+                        selects=(("membro", "Membro", lambda: select),))(i)
 
     def dividend_form(self, cid):
         async def prepare(i, fields):

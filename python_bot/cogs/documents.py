@@ -594,7 +594,7 @@ class Documents(commands.Cog):
             view.add_item(button)
         await send_panel(interaction, card, view, edit=True)
 
-    async def open_issue_form(self, interaction, *, target=None):
+    async def open_issue_form(self, interaction, *, target):
         if not document_access(interaction):
             return await respond(interaction, "Sem autorização para emitir porte de RP.")
         model_select = discord.ui.Select(
@@ -609,19 +609,13 @@ class Documents(commands.Cog):
             models = [code for code in PERMIT_MODELS if code in selected]
             if not models or len(models) != len(selected):
                 raise CharacterError("Selecione um ou os dois modelos disponíveis para o porte RP.")
-            if target:
-                key, expected = target
-            else:
-                raw = fields["titular"].split()
-                if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in {"1", "2"}:
-                    raise CharacterError("Informe o ID do Discord seguido do número do personagem.")
-                key, expected = slot_key(int(raw[0]), int(raw[1])), None
+            key, expected = target
             days = int(fields["dias"]) if fields["dias"].isdigit() else 0
             if not 1 <= days <= 3650:
                 raise CharacterError("Informe validade entre 1 e 3650 dias.")
             def add(data):
                 rg = data["rgs"].get(key)
-                if not eligible(rg) or expected is not None and rg["numero"] != expected:
+                if not eligible(rg) or rg["numero"] != expected:
                     raise CharacterError("Selecione um RG aprovado e atual do personagem.")
 
                 docs = data.setdefault("documentos", {})
@@ -645,8 +639,6 @@ class Documents(commands.Cog):
                             f"**Modelos autorizados no RP** {permit_models_text(row)}",
             ))
         fields = [("dias", "Validade em dias", 4, 1), ("motivo", "Fundamentação RP", 250, 5)]
-        if not target:
-            fields.insert(0, ("titular", "ID do Discord e personagem (1 ou 2)", 30, 17))
         form = Form("Emitir porte de RP", fields, issue)
         form.add_item(discord.ui.Label(text="Modelos autorizados no RP", component=model_select))
         await interaction.response.send_modal(form)

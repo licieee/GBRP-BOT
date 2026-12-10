@@ -16,7 +16,9 @@ usam Components V2, com extratos anexados e avisos privados.
   aplicações, BVG, criptomoedas e folha. A administração publica ou atualiza
   o painel de abertura por `/painel banco staff`.
 - `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
-  membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
+  membros, PIX e pedidos de dividendos. No cadastro, selecione o titular
+  pelo perfil do Discord e informe o nome e o setor da empresa. Empresas
+  novas usam o limite e a manutenção padrão. `/faccao consultar` usa créditos
   separados, vinculados a eventos RP, com processamento no MySQL. Em
   **Lavagem RP**, escolha pelo nome uma empresa ativa da qual você seja
   titular ou membro e informe o valor da conversão.
