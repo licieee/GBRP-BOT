@@ -178,7 +178,7 @@ def company_for(e, company_id):
     return row
 
 
-def register_company(e, owner, name, sector, activity):
+def register_company(e, owner, name, sector, activity="media"):
     if activity not in LEVELS:
         raise CharacterError("Informe baixa, media ou alta para a atividade.")
     if any(company_status(c) != "encerrada" and str(c["nome"]).casefold() == name.casefold() for c in e["empresas"].values()):

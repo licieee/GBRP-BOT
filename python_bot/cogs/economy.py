@@ -285,12 +285,15 @@ class OwnedView(LoggedView):
 
 
 class Form(LoggedModal):
-    def __init__(self, title, fields, callback, *, edit_source=False):
+    def __init__(self, title, fields, callback, *, edit_source=False, selects=()):
         super().__init__(title=title, timeout=300)
         self.callback = callback
         self.edit_source = edit_source
         self.fields = {}
         self.limits = {}
+        self.selects = selects
+        for _, label, select in self.selects:
+            self.add_item(discord.ui.Label(text=label, component=select))
         for name, label, maximum, minimum in fields:
             field = discord.ui.TextInput(max_length=maximum, min_length=minimum,
                                          style=discord.TextStyle.paragraph if maximum > 160 else discord.TextStyle.short)
@@ -308,6 +311,13 @@ class Form(LoggedModal):
             for key, (minimum, maximum, label) in self.limits.items():
                 if not minimum <= len(values[key]) <= maximum:
                     raise CharacterError(f"Confira o campo {label}.")
+            for key, label, select in self.selects:
+                if len(select.values) != 1:
+                    raise CharacterError(f"Confira a seleção em {label}.")
+                selected = select.values[0]
+                if isinstance(select, (discord.ui.UserSelect, discord.ui.RoleSelect)) and not hasattr(selected, "id"):
+                    raise CharacterError(f"A seleção em {label} está indisponível. Abra o formulário novamente.")
+                values[key] = selected
             await self.callback(interaction, values)
         except CharacterError as error:
             await respond(interaction, str(error))
@@ -463,9 +473,17 @@ class Economy(commands.Cog):
         navigation(card, self.warrants_panel, page=page, last=last)
         await present(interaction, card, edit=True)
 
-    async def warrant_form(self, interaction):
+    async def warrant_form(self, interaction, *, target=None):
         if not in_roles(interaction, JUDGES):
             return await respond(interaction, "Somente juízes podem registrar mandados.")
+        if target is None:
+            async def choose(i, key, number, company):
+                await self.warrant_form(i, target=(key, number, company))
+
+            return await self.hub.account_targets(interaction, "Judiciário", "⚖️ Selecionar alvo do mandado", choose,
+                                                  roles=JUDGES, back=self.warrants_panel)
+        key, number, company = target
+
         async def issue(i, fields):
             if not in_roles(i, JUDGES):
                 raise CharacterError("Acesso negado.")
@@ -474,22 +492,20 @@ class Economy(commands.Cog):
             if corp not in {"PC", "PF", "AMBAS"} or not hours.isascii() or not hours.isdigit() or not 1 <= int(hours) <= 720:
                 raise CharacterError("Informe PC, PF ou AMBAS e a validade em horas (1 a 720).")
             first, last = parse_period(fields["periodo"])
-            target = fields["alvo"].upper()
             def change(state):
                 e = economy(state)
-                company = e["empresas"].get(target)
-                accounts = [key for key, a in e["contas"].items() if str(a["numero"]).upper() == target]
-                if company and not company.get("excluidoEm") and not accounts:
-                    kind, key = "empresa", target
-                elif len(accounts) == 1 and not company:
-                    kind, key = "pessoa", accounts[0]
+                if company:
+                    row = e["empresas"].get(key)
+                    if company_status(row) == "encerrada" or str(row.get("numero", key)) != number:
+                        raise CharacterError("Empresa indisponível ou substituída. Abra o painel de novo.")
                 else:
-                    raise CharacterError("Conta ou empresa ativa não encontrada pelo código informado.")
+                    account_for(e, key, number)
                 if any(fields["numero"].casefold() == str(row["numero"]).casefold() for row in e["autorizacoesBancarias"].values()):
                     raise CharacterError("Mandado já registrado.")
                 now = timestamp()
                 row = dict(id=identifier("AUT"), numero=fields["numero"], juiz=str(i.user.id),
-                           tipo=kind, alvo=key, conta=target if kind == "pessoa" else None, corporacao=corp, inicioPeriodo=first, fimPeriodo=last,
+                           tipo="empresa" if company else "pessoa", alvo=key, conta=None if company else number,
+                           corporacao=corp, inicioPeriodo=first, fimPeriodo=last,
                            periodoTexto=fields["periodo"], em=now, ate=now + int(hours)*3_600_000, ativo=True, motivo=fields["motivo"])
                 e["autorizacoesBancarias"][row["id"]] = row
                 return row
@@ -497,7 +513,7 @@ class Economy(commands.Cog):
             await self.hub.receipt(i, "Judiciário", row, back=self.warrants_panel)
             await self.audit(i, "Mandado registrado", row["id"])
         await interaction.response.send_modal(Form("Registrar mandado do RP", (
-            ("numero", "Número do mandado", 90, 3), ("alvo", "Número da conta ou ID da empresa", 60, 1),
+            ("numero", "Número do mandado", 90, 3),
             ("periodo", "Período: DD/MM/AAAA a DD/MM/AAAA", 35, 21),
             ("acesso", "Corporação e validade em horas (PC 48)", 20, 4), ("motivo", "Fundamentação RP", 300, 10),
         ), issue))
