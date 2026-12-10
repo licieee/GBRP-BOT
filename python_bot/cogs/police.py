@@ -553,8 +553,8 @@ class Police(commands.Cog):
                 result.button("Voltar", back, emoji="↩️")
             await present(j, result, edit=True)
 
-        card.button("Confirmar exclusão" if reason else "Confirmar", confirm, style=DANGER if reason else SUCCESS)
-        card.button("Cancelar", cancel)
+        card.button("Confirmar exclusão" if reason else "Confirmar", confirm, emoji="✅", style=DANGER if reason else SUCCESS)
+        card.button("Cancelar", cancel, emoji="✖️")
         await present(i, card)
 
     @staticmethod

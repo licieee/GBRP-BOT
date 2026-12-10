@@ -890,11 +890,11 @@ class Tickets(commands.Cog):
         priority.callback = lambda i: self.update_assignment(i, ticket_id, priority=priority.values[0])
         transfer = discord.ui.UserSelect(placeholder="Transferir para um membro da staff", row=1)
         transfer.callback = lambda i: self.update_assignment(i, ticket_id, member_id=transfer.values[0].id)
-        release = discord.ui.Button(label="Liberar", row=2, disabled=not row.get("handler"))
+        release = discord.ui.Button(label="Liberar", emoji="🔓", row=2, disabled=not row.get("handler"))
         release.callback = lambda i: self.update_assignment(i, ticket_id)
         rename = discord.ui.Button(label="Renomear", row=2, emoji="✏️")
         rename.callback = lambda i: self.action(i, ticket_id, "rename")
-        close = discord.ui.Button(label="Encerrar atendimento", row=2, style=discord.ButtonStyle.danger)
+        close = discord.ui.Button(label="Encerrar atendimento", emoji="🔒", row=2, style=discord.ButtonStyle.danger)
         close.callback = lambda i: self.close_form(i, ticket_id)
         for item in (priority, transfer, release, rename, close):
             view.add_item(item)
@@ -1071,7 +1071,8 @@ class TicketAdminResults(LoggedView):
         return False
 
     def button(self, label, callback):
-        item = discord.ui.Button(label=label)
+        emoji = {"Anterior": "⬅️", "Próxima": "➡️", "Todo o período": "🗂️", "Este mês": "📅"}[label]
+        item = discord.ui.Button(label=label, emoji=emoji)
         item.callback = callback
         self.add_item(item)
 
@@ -1139,7 +1140,7 @@ class TicketDashboard(LoggedView):
         self.update_controls()
         await send_panel(interaction, self.card(), self, edit=True)
 
-    @discord.ui.button(label="Publicar painel de suporte", row=1)
+    @discord.ui.button(label="Publicar painel de suporte", emoji="📢", row=1)
     async def publish(self, interaction, _):
         await self.cog.publish_panel(interaction)
 

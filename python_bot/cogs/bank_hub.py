@@ -166,6 +166,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
             body += f"\n**Operação** `{receipt['operacao']}`"
         if receipt.get("solicitacao"):
             body += f"\n**Pedido** `{receipt['solicitacao']}`"
+        if receipt.get("ordem"):
+            body += f"\n**Ordem BVG** `{receipt['ordem']}`"
         title = "✅ Comprovante PIX" if str(receipt.get("tipo")).startswith("pix") else "✅ Operação registrada"
         card = self.card(i, section, title, body, protocol=receipt["id"])
         if back:
@@ -268,7 +270,7 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                         emoji="🏢", style=PRIMARY)
             card.new_row()
             card.button("Digitar chave PIX", open_transfer(), emoji="🔑")
-            card.button("Voltar", back)
+            card.button("Voltar", back, emoji="↩️")
         else:
             target_list = [(code, row) for kind, code, row in pix_destinations(e)
                            if kind == target_kind and code != key
@@ -459,7 +461,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                 f"{'Suspenso' if a.get('suspenso') else funds(a['preco']-(a.get('precoAnterior') or a['preco']))}"
                 for t, a in assets[:18]]
         card = BankCard(None, "BVG", "📈 Cotações da Bolsa de Gramado",
-                        ("\n".join(rows) or "Nenhum ativo listado.") + f"\n-# Até 18 de {len(assets)} ativos • Mercado completo no banco")
+                        ("\n".join(rows) or "Nenhum ativo listado.") + f"\n-# Até 18 de {len(assets)} ativos • Mercado completo no banco",
+                        colour=0x12537C)
         msg = None
         if e.get("quoteMsg"):
             try:

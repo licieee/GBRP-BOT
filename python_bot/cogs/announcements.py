@@ -35,6 +35,10 @@ EDITOR_CONTROLS = (
     (("preview", "Pré-visualizar", PRIMARY), ("publish", "Publicar", SUCCESS), ("cancel", "Cancelar", DANGER)),
 )
 CONFIRM_CONTROLS = ((("confirm", "Confirmar", SUCCESS), ("back", "Voltar", SECONDARY)),)
+CONTROL_EMOJIS = {
+    "title": "📝", "appearance": "🎨", "section": "➕", "divider": "➖", "link": "🔗", "undo": "↶",
+    "remove-link": "🗑️", "preview": "👁️", "publish": "📢", "cancel": "✖️", "confirm": "✅", "back": "↩️",
+}
 MODAL_FIELDS = {
     "title": ("Título e conteúdo", (
         ("title", "Título", 150, True, False), ("body", "Conteúdo", 3000, True, True),
@@ -153,7 +157,7 @@ def editor_view(draft, revision, *, confirming=False):
     for row, controls in enumerate(rows):
         for action, label, style in controls:
             view.add_item(AnnouncementButton(action, draft.key, revision, discord.ui.Button(
-                label=label, style=style, row=row, custom_id=f"comv2:{action}:{draft.key}:{revision}",
+                label=label, style=style, emoji=CONTROL_EMOJIS[action], row=row, custom_id=f"comv2:{action}:{draft.key}:{revision}",
             )))
     return view
 

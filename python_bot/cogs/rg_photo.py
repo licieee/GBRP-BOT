@@ -131,6 +131,7 @@ class ReviewButton(
         super().__init__(discord.ui.Button(
             custom_id=f"rgfoto:{action}:{key}:{request_id}",
             label="Aprovar" if action == "aprovar" else "Declinar",
+            emoji="✅" if action == "aprovar" else "❌",
             style=discord.ButtonStyle.success if action == "aprovar" else discord.ButtonStyle.danger,
         ))
 

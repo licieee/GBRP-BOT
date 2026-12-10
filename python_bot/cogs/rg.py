@@ -151,7 +151,7 @@ class ContinueRG(LoggedView):
         super().__init__(timeout=300)
         self.cog, self.key, self.original, self.values, self.owner = cog, key, original, values, owner
 
-    @discord.ui.button(label="Continuar", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Continuar", emoji="➡️", style=discord.ButtonStyle.primary)
     async def proceed(self, interaction, _):
         if interaction.user.id != self.owner or not form_allowed(interaction, self.original is not None):
             return await respond(interaction, "Formulário de outro usuário ou sem permissão.")
@@ -201,7 +201,7 @@ class RGPanel(LoggedView):
         super().__init__(timeout=None)
         self.cog = cog
 
-    @discord.ui.button(label="Fazer RG", style=discord.ButtonStyle.primary, custom_id="rg_iniciar")
+    @discord.ui.button(label="Fazer RG", emoji="🪪", style=discord.ButtonStyle.primary, custom_id="rg_iniciar")
     async def open(self, interaction, _):
         if not form_allowed(interaction, False):
             return await respond(interaction, "Você precisa estar na whitelist para fazer um RG.")
@@ -218,7 +218,7 @@ class RGPanel(LoggedView):
                 summary = "Pedido em análise" if pending else "Disponível para cadastro"
             lines.append(f"**Personagem {slot}** — {summary}")
             if not registered and not pending:
-                button = discord.ui.Button(label=f"Fazer RG {slot}", style=discord.ButtonStyle.primary)
+                button = discord.ui.Button(label=f"Fazer RG {slot}", emoji="🪪", style=discord.ButtonStyle.primary)
                 button.callback = self.cog.start_slot(interaction.user.id, key)
                 buttons.append(button)
         for button in buttons:
@@ -239,11 +239,11 @@ class ReviewRG(LoggedView):
         await respond(interaction, "Análise de RG restrita à staff no canal de revisão.")
         return False
 
-    @discord.ui.button(label="Aprovar", style=discord.ButtonStyle.success, custom_id="rg_aprovar")
+    @discord.ui.button(label="Aprovar", emoji="✅", style=discord.ButtonStyle.success, custom_id="rg_aprovar")
     async def approve(self, interaction, _):
         await self.cog.decide(interaction, interaction.message)
 
-    @discord.ui.button(label="Negar", style=discord.ButtonStyle.danger, custom_id="rg_negar")
+    @discord.ui.button(label="Negar", emoji="❌", style=discord.ButtonStyle.danger, custom_id="rg_negar")
     async def deny(self, interaction, _):
         await interaction.response.send_modal(RGDeny(self.cog, interaction.message))
 
@@ -586,7 +586,7 @@ class RG(commands.Cog):
         card = rg_card(record, key, None, image=image)
         options = {}
         if message:
-            options["view"] = discord.ui.View().add_item(discord.ui.Button(label="Abrir publicação do RG", url=message.jump_url))
+            options["view"] = discord.ui.View().add_item(discord.ui.Button(label="Abrir publicação do RG", emoji="🔗", url=message.jump_url))
         await interaction.edit_original_response(embed=card, attachments=files, allowed_mentions=NO_PINGS, **options)
 
     @app_commands.guilds(GUILD)

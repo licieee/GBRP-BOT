@@ -238,7 +238,7 @@ class Casino(commands.Cog):
                     await i.response.defer(thinking=True, ephemeral=True)
                     result = await self.store.update(lambda data: blackjack_move(data, uid, hand["id"], hand["rev"], taking))
                     await self.result(i, uid, result)
-                card.button(name, move, style=PRIMARY)
+                card.button(name, move, emoji="🃏" if hit else "✋", style=PRIMARY)
         elif outcome.get("cancelled"):
             card = BankCard(interaction.user.id, "Cassino RP", "Partida encerrada", "A conta original foi removida.")
         else:
@@ -303,7 +303,8 @@ class Casino(commands.Cog):
                         ), select))
                     await j.response.defer(thinking=True, ephemeral=True)
                     await run(j)
-                card.button(label, play, style=PRIMARY)
+                icon, name = label.split(maxsplit=1)
+                card.button(name, play, emoji=icon, style=PRIMARY)
         card.new_row()
         card.button("Histórico", self.history, emoji="📜")
 

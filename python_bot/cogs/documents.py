@@ -387,7 +387,7 @@ class Documents(commands.Cog):
         view = OwnedView(interaction.user.id)
         for key, profile in profiles.items():
             _, slot = owner_and_slot(key)
-            button = discord.ui.Button(label=f"Personagem {slot} • {text_value(profile.get('nome') or 'RG', 48)}")
+            button = discord.ui.Button(label=f"Personagem {slot} • {text_value(profile.get('nome') or 'RG', 48)}", emoji="🪪")
 
             async def select(i, selected_key=key, rg=profile["numero"]):
                 await self.open_issue_form(i, target=(selected_key, rg))
@@ -436,7 +436,8 @@ class Documents(commands.Cog):
             view.add_item(menu)
 
         def button(label, callback):
-            item = discord.ui.Button(label=label)
+            emoji = {"Anterior": "⬅️", "Próxima": "➡️", "Escolher outro titular": "👤"}[label]
+            item = discord.ui.Button(label=label, emoji=emoji)
             item.callback = callback
             view.add_item(item)
 
@@ -456,7 +457,8 @@ class Documents(commands.Cog):
         card = document_panel("⚙️ Gerenciar documento", f"**Protocolo:** `{code}` • **RG:** `{row['rg']}`")
         view = OwnedView(interaction.user.id)
         for action in document_actions(row):
-            button = discord.ui.Button(label=action.capitalize(), style=(
+            button = discord.ui.Button(label=action.capitalize(),
+                                       emoji={"suspender": "⏸️", "reativar": "▶️", "revogar": "↩️", "renovar": "🔄"}[action], style=(
                 discord.ButtonStyle.danger if action == "revogar" else discord.ButtonStyle.secondary
             ))
 

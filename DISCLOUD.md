@@ -26,6 +26,27 @@ usam Components V2, com extratos anexados e avisos privados.
   antes de vincular registros legados às contas atuais. Os ciclos financeiros
   usam horário de Brasília. As cotações operam independentemente de SSU.
 
+### Investimentos
+
+Em `/banco consultar → Investimentos`, o patrimônio inclui o saldo bancário,
+as ações, as aplicações atualizadas e as criptomoedas do personagem. O painel
+separa resultado realizado da valorização ainda em carteira. Use **Minhas
+ordens** para cadastrar ou cancelar ordens limitadas de 1 dia, 7 dias ou até
+cancelar. A confirmação reserva saldo ou ações. O processamento usa o preço
+e a prioridade do livro e a liquidez existente do caixa BVG. Ordens legadas
+mantêm consulta, cancelamento, expiração e as reservas anteriores.
+
+A BVG atualiza a cotação a cada cinco minutos com chances de 55% de alta,
+40% de queda e 5% de estabilidade, limitadas pela janela móvel de 30 minutos.
+Criptomoedas usam 57% de alta, 38% de queda e 5% de estabilidade. As taxas
+já gravadas continuam em uso. A taxa padrão de compra e venda de cripto é
+0,50%. Transferências só cobram taxa se a staff configurar `TRANSF`.
+
+Aplicações conservam a taxa contratada. Dividendos de empresas podem ser
+agendados em horário de Brasília após aprovação e gravam a posição da data-base.
+A configuração de novos dividendos automáticos aceita ciclo diário ou semanal.
+Os ciclos semanais existentes conservam seu intervalo.
+
 O painel administrativo permite configurar os canais de abertura, bolsa,
 auditoria e inteligência. Mantenha auditoria e inteligência restritos aos
 cargos autorizados. Confirme as permissões de visualização e publicação

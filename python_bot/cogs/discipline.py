@@ -99,11 +99,11 @@ class HistoryView(LoggedView):
         async with self.cog.proofs(record, upload_budget(interaction)) as files:
             await send_panel(interaction, embed, downloads, files=files)
 
-    @discord.ui.button(label="Anterior", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Anterior", emoji="⬅️", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction, _):
         await self.cog.render(interaction, self.person, self.page - 1, update=True)
 
-    @discord.ui.button(label="Próxima", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="Próxima", emoji="➡️", style=discord.ButtonStyle.secondary)
     async def next(self, interaction, _):
         await self.cog.render(interaction, self.person, self.page + 1, update=True)
 
@@ -131,7 +131,7 @@ class EvidenceDownloads(LoggedView):
         else:
             for label, target in (("Parte anterior", part - 1), ("Próxima parte", part + 1)):
                 disabled = target < 0 or target * budget >= row["evidenciasTamanhos"][name]
-                button = discord.ui.Button(label=label, disabled=disabled)
+                button = discord.ui.Button(label=label, emoji="⬅️" if target < part else "➡️", disabled=disabled)
 
                 async def download(i, target=target):
                     await self.send_part(i, name, target, budget=budget)
@@ -746,7 +746,7 @@ class DisciplinePanel(LoggedView):
         await respond(interaction, "Painel de outra pessoa ou sem permissão.")
         return False
 
-    @discord.ui.button(label="Aplicar punição", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="Aplicar punição", emoji="⚖️", style=discord.ButtonStyle.primary)
     async def begin(self, interaction, _):
         if not disciplinary_access(interaction):
             return await respond(interaction, "Seu cargo não pode aplicar punições.")
@@ -830,7 +830,7 @@ class DisciplinePanel(LoggedView):
             view.add_item(menu)
         for label, dest in (("Anterior", page - 1), ("Próxima", page + 1)):
             if 0 <= dest <= last:
-                button = discord.ui.Button(label=label)
+                button = discord.ui.Button(label=label, emoji="⬅️" if dest < page else "➡️")
                 button.callback = lambda i, p=dest: self.record_choices(i, owner, action, p)
                 view.add_item(button)
         back = discord.ui.Button(label="Voltar", emoji="↩️")
@@ -842,11 +842,11 @@ class DisciplinePanel(LoggedView):
                                       + (text or "Nenhuma punição disponível para esta ação."))
         await send_panel(interaction, card, view, edit=True)
 
-    @discord.ui.button(label="Revogar", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="Revogar", emoji="↩️", style=discord.ButtonStyle.danger)
     async def revoke(self, interaction, _):
         await self.choose_record(interaction, "revoke")
 
-    @discord.ui.button(label="Arquivar")
+    @discord.ui.button(label="Arquivar", emoji="🗄️")
     async def archive(self, interaction, _):
         await self.choose_record(interaction, "archive")
 
