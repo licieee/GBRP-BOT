@@ -60,7 +60,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         channel = Mock(spec=discord.TextChannel)
         channel.id = channel_id
-        channel.guild = SimpleNamespace(id=GUILD_ID, icon=SimpleNamespace(url="https://cdn.example/brasao.png"))
+        channel.guild = SimpleNamespace(id=GUILD_ID, icon=SimpleNamespace(url="https://cdn.example/brasao.png"),
+                                        me=SimpleNamespace(id=100),
+                                        get_role=Mock(return_value=SimpleNamespace(mentionable=True)))
         channel.history = history
         channel.send = AsyncMock(side_effect=send)
         channel.get_partial_message = Mock(side_effect=partial)
@@ -259,6 +261,19 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             channel.send.assert_awaited_once()
         self.assertTrue(await restarted.sync())
         self.assertEqual(self.edits.await_count, 2)
+
+    async def test_server_start_up_is_the_only_mention_even_if_role_is_not_mentionable(self):
+        channel = self.channels[VOTE_CHANNEL]
+        channel.guild.get_role.return_value.mentionable = False
+        channel.permissions_for.return_value.mention_everyone = False
+        staff = self.interaction(staff=True, member_id=DEVELOPER_ID)
+        with self.assertLogs("GBRP", level="WARNING") as logs:
+            await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        channel.guild.get_role.assert_called_once_with(SSU_PING_ROLE)
+        self.assertIn(str(SSU_PING_ROLE), logs.output[0])
+        payload = channel.send.await_args.kwargs
+        self.assertEqual(payload["content"], f"🔔 <@&{SSU_PING_ROLE}>")
+        self.assertEqual(payload["allowed_mentions"].to_dict(), {"parse": [], "roles": [SSU_PING_ROLE]})
 
     async def test_pending_legacy_closure_ignores_old_dev_ping_flag(self):
         change_session(self.state, "offline")

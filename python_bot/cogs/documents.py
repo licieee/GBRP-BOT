@@ -13,6 +13,7 @@ from ..panel_ui import send_panel
 from ..presentation import ACCENTS, embed_card
 from ..runtime_logging import LOG, LoggedView
 from ..storage import MySQLStorage
+from .bank_ui import paginate, text_value
 from .economy import ECON_ADMIN, PF, Form, OwnedView, in_roles
 from .rg import CharacterError, GUILD, SLOTS
 from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
@@ -147,6 +148,21 @@ def document_status(row):
     if row.get("status") == "suspenso" and row.get("suspensoAte") and row["suspensoAte"] <= now:
         return "ativo"
     return row.get("status")
+
+
+def document_actions(row):
+    actions = {
+        "ativo": ("suspender", "revogar", "renovar"),
+        "suspenso": ("reativar", "revogar"),
+        "vencido": ("renovar", "revogar"),
+    }.get(document_status(row), ())
+    return tuple(action for action in actions if action != "renovar" or row["tipo"] == "porte")
+
+
+def document_panel(title, description):
+    return embed_card(section="Registro institucional", title=title, colour=0x1F3A70, description=description).set_footer(
+        text="Gramado Brasil Roleplay • Documentos exclusivamente RP",
+    )
 
 
 def format_date(value):
@@ -331,51 +347,93 @@ class Documents(commands.Cog):
         async def refresh(i):
             await self.dashboard(i, edit=True)
 
-        for label, emoji, callback in (
-            ("Emitir porte", "🪪", self.open_issue_form),
-            ("Gerenciar documentos", "🗂️", self.open_manage_form),
-            ("Consultar cadastros", "🔎", self.lookup_documents),
-            ("Atualizar", "🔄", refresh),
+        for label, emoji, callback, row in (
+            ("Emitir porte", "📋", lambda i: self.lookup_documents(i, mode="issue"), 0),
+            ("Gerenciar documentos", "⚙️", lambda i: self.lookup_documents(i, mode="manage"), 1),
+            ("Consultar cadastros", "📑", self.lookup_documents, 1),
+            ("Atualizar", "🔄", refresh, 1),
         ):
-            button = discord.ui.Button(label=label, emoji=emoji)
+            style = discord.ButtonStyle.primary if row == 0 else discord.ButtonStyle.secondary
+            button = discord.ui.Button(label=label, emoji=emoji, row=row, style=style)
             button.callback = callback
             view.add_item(button)
         await send_panel(interaction, card, view, edit=edit)
 
-    async def lookup_documents(self, interaction):
+    async def lookup_documents(self, interaction, *, mode="list"):
         if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para consultar documentos.")
         view = OwnedView(interaction.user.id)
         user = discord.ui.UserSelect(placeholder="Selecione o titular dos documentos")
 
         async def choose(i):
-            await self.document_registry(i, user.values[0].id)
+            owner = user.values[0].id
+            if mode == "issue":
+                await self.select_permit_profile(i, owner)
+            else:
+                await self.document_registry(i, owner, mode=mode)
 
         user.callback = choose
         view.add_item(user)
-        card = embed_card(section="Registro institucional", title="🔎 Consultar cadastros", colour=0x1F3A70,
-                          description="Selecione o membro para consultar os documentos dos seus personagens RP.")
+        title = {"list": "🔎 Consultar cadastros", "issue": "📋 Emitir porte", "manage": "⚙️ Gerenciar documentos"}[mode]
+        card = document_panel(title, "Selecione o membro para continuar.")
         await send_panel(interaction, card, view, edit=True)
 
-    async def document_registry(self, interaction, owner, page=0):
-        from .bank_ui import paginate
+    async def select_permit_profile(self, interaction, owner):
+        if not in_roles(interaction, PERMIT_ROLES):
+            return await respond(interaction, "Sem autorização para emitir porte de RP.")
+        profiles = valid_profiles(await self.store.read(), owner)
+        card = document_panel("👤 Selecionar personagem",
+                              f"**Titular:** <@{owner}>\nEscolha o RG aprovado." if profiles else "Nenhum RG aprovado.")
+        view = OwnedView(interaction.user.id)
+        for key, profile in profiles.items():
+            _, slot = owner_and_slot(key)
+            button = discord.ui.Button(label=f"Personagem {slot} • {text_value(profile.get('nome') or 'RG', 48)}")
 
+            async def select(i, selected_key=key, rg=profile["numero"]):
+                await self.open_issue_form(i, target=(selected_key, rg))
+
+            button.callback = select
+            view.add_item(button)
+        button = discord.ui.Button(label="Voltar", emoji="↩️")
+        button.callback = lambda i: self.lookup_documents(i, mode="issue")
+        view.add_item(button)
+        await send_panel(interaction, card, view, edit=True)
+
+    async def document_registry(self, interaction, owner, page=0, *, mode="list"):
         if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para consultar documentos.")
         admin = in_roles(interaction, DOCUMENT_ADMIN_ROLES)
         state = await self.store.read()
         keys = {slot_key(owner, slot): slot for slot in (1, 2)}
         matches = [(str(code), row) for code, row in state.get("documentos", {}).items()
-                   if str(row.get("uid")) in keys and (row.get("tipo") == "porte" or admin)]
+                   if str(row.get("uid")) in keys and (row.get("tipo") == "porte" or admin and row.get("tipo") == "funcional")]
+        if mode == "manage":
+            profiles = valid_profiles(state, owner)
+            matches = [(code, row) for code, row in matches
+                       if (row["tipo"] == "porte" or row.get("v41Instituicao"))
+                       and profiles.get(str(row["uid"]), {}).get("numero") == row["rg"]
+                       and document_actions(row)]
         matches.sort(key=lambda entry: (entry[1].get("em") or 0, entry[0]), reverse=True)
         rows, page, last = paginate(matches, page, 8)
-        card = embed_card(section="Registro institucional", title="🗂️ Documentos registrados", colour=0x1F3A70,
-                          description=f"**Titular:** <@{owner}> • **Página {page + 1}/{last + 1}**")
+        card = document_panel("🗂️ Documentos registrados", f"**Titular:** <@{owner}> • **Página {page + 1}/{last + 1}**")
         lines = [f"**Personagem {keys[str(row['uid'])]}** • `{code}` • "
-                 f"{'Identidade funcional' if row.get('tipo') == 'funcional' else 'Porte RP'} • "
+                 f"{'Identidade funcional' if row['tipo'] == 'funcional' else 'Porte RP'} • "
                  f"{NAMES.get(document_status(row), 'Indisponível')}" for code, row in rows]
         card.add_field(name="Cadastros", value="\n".join(lines) or "Nenhum documento encontrado.", inline=False)
         view = OwnedView(interaction.user.id)
+
+        if mode == "manage" and rows:
+            menu = discord.ui.Select(placeholder="Selecione o documento", options=[
+                discord.SelectOption(label=code[:100], value=code,
+                                     description=f"Personagem {keys[str(row['uid'])]} • {row['tipo'].capitalize()}")
+                for code, row in rows
+            ])
+
+            async def select(i):
+                await self.document_actions_panel(i, menu.values[0])
+
+            menu.callback = select
+            view.add_item(menu)
 
         def button(label, callback):
             item = discord.ui.Button(label=label)
@@ -383,31 +441,54 @@ class Documents(commands.Cog):
             view.add_item(item)
 
         if page:
-            button("Anterior", lambda i: self.document_registry(i, owner, page - 1))
+            button("Anterior", lambda i: self.document_registry(i, owner, page - 1, mode=mode))
         if page < last:
-            button("Próxima", lambda i: self.document_registry(i, owner, page + 1))
-        button("Escolher outro titular", self.lookup_documents)
+            button("Próxima", lambda i: self.document_registry(i, owner, page + 1, mode=mode))
+        button("Escolher outro titular", lambda i: self.lookup_documents(i, mode=mode))
         await send_panel(interaction, card, view, edit=True)
 
-    async def open_issue_form(self, interaction):
+    async def document_actions_panel(self, interaction, code):
+        if not in_roles(interaction, PERMIT_ROLES):
+            return await respond(interaction, "Sem autorização para alterar documentos.")
+        row = (await self.store.read()).get("documentos", {}).get(code)
+        if not row or row["tipo"] != "porte" and not in_roles(interaction, DOCUMENT_ADMIN_ROLES):
+            return await respond(interaction, "Documento indisponível.")
+        card = document_panel("⚙️ Gerenciar documento", f"**Protocolo:** `{code}` • **RG:** `{row['rg']}`")
+        view = OwnedView(interaction.user.id)
+        for action in document_actions(row):
+            button = discord.ui.Button(label=action.capitalize(), style=(
+                discord.ButtonStyle.danger if action == "revogar" else discord.ButtonStyle.secondary
+            ))
+
+            async def select(i, operation=action):
+                await self.open_manage_form(i, selected=(code, operation))
+
+            button.callback = select
+            view.add_item(button)
+        await send_panel(interaction, card, view, edit=True)
+
+    async def open_issue_form(self, interaction, *, target=None):
         if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para emitir porte de RP.")
 
         async def issue(i, fields):
             if not in_roles(i, PERMIT_ROLES):
                 raise CharacterError("Sem autorização para emitir porte de RP.")
-            raw = fields["titular"].split()
-            if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in {"1", "2"}:
-                raise CharacterError("Informe o ID do Discord seguido do número do personagem.")
+            if target:
+                key, expected = target
+            else:
+                raw = fields["titular"].split()
+                if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in {"1", "2"}:
+                    raise CharacterError("Informe o ID do Discord seguido do número do personagem.")
+                key, expected = slot_key(int(raw[0]), int(raw[1])), None
             days = int(fields["dias"]) if fields["dias"].isdigit() else 0
             if not 1 <= days <= 3650:
                 raise CharacterError("Informe validade entre 1 e 3650 dias.")
-            owner = int(raw[0])
-            key = slot_key(owner, int(raw[1]))
             def add(data):
                 rg = data["rgs"].get(key)
-                if not eligible(rg):
-                    raise CharacterError("O personagem precisa de um RG aprovado.")
+                if not eligible(rg) or expected is not None and rg["numero"] != expected:
+                    raise CharacterError("Selecione um RG aprovado e atual do personagem.")
+
                 docs = data.setdefault("documentos", {})
                 if any(str(doc.get("uid")) == key and doc.get("rg") == rg["numero"] and doc.get("tipo") == "porte"
                        and document_status(doc) in {"ativo", "suspenso"} for doc in docs.values()):
@@ -427,21 +508,21 @@ class Documents(commands.Cog):
                 section="Registro institucional", title="Porte RP emitido", protocol=row["id"],
                 description=f"RG: `{row['rg']}`\nValidade: {format_date(row['validade'])}",
             ))
-        await interaction.response.send_modal(Form("Emitir porte de RP", (
-            ("titular", "ID do Discord e personagem (1 ou 2)", 30, 17),
-            ("dias", "Validade em dias", 4, 1), ("motivo", "Fundamentação RP", 250, 5),
-        ), issue))
+        fields = [("dias", "Validade em dias", 4, 1), ("motivo", "Fundamentação RP", 250, 5)]
+        if not target:
+            fields.insert(0, ("titular", "ID do Discord e personagem (1 ou 2)", 30, 17))
+        await interaction.response.send_modal(Form("Emitir porte de RP", fields, issue))
 
-    async def open_manage_form(self, interaction):
+    async def open_manage_form(self, interaction, *, selected=None):
         if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para alterar documentos.")
 
         async def manage(i, fields):
-            code = fields["codigo"].upper()
-            action = fields["acao"].lower()
+            code, action = selected or (fields["codigo"].upper(), fields["acao"].lower())
             if action not in {"suspender", "reativar", "revogar", "renovar"}:
                 raise CharacterError("Ação inválida. Use suspender, reativar, revogar ou renovar.")
-            days = int(fields["dias"]) if fields["dias"].isdigit() else 0
+            value = fields.get("dias", "")
+            days = int(value) if value.isdigit() else 0
             if action == "renovar" and not 1 <= days <= 3650:
                 raise CharacterError("A renovação exige de 1 a 3650 dias.")
             def change(data):
@@ -455,19 +536,13 @@ class Documents(commands.Cog):
                 rg = data["rgs"].get(str(row["uid"]))
                 if not eligible(rg) or rg["numero"] != row["rg"]:
                     raise CharacterError("RG substituído; documento preservado.")
-                current = document_status(row)
                 same = [doc for doc in data.get("documentos", {}).values()
                         if (str(doc.get("uid")), doc.get("rg"), doc.get("tipo"), doc.get("v41Instituicao"))
                         == (str(row["uid"]), row["rg"], kind, row.get("v41Instituicao"))
                         and not doc.get("arquivadoEm")]
                 if any((doc.get("em") or 0) > (row.get("em") or 0) for doc in same):
                     raise CharacterError("Este documento tem uma emissão mais recente.")
-                available_actions = ({"suspender", "revogar", "renovar"} if current == "ativo" else
-                                     {"reativar", "revogar"} if current == "suspenso" else
-                                     {"renovar", "revogar"} if current == "vencido" else set())
-                if kind == "funcional":
-                    available_actions.discard("renovar")
-                if action not in available_actions or days > 3650:
+                if action not in document_actions(row) or days > 3650:
                     raise CharacterError("Ação ou prazo indisponível para este documento.")
                 now = timestamp()
                 if action == "suspender":
@@ -487,10 +562,13 @@ class Documents(commands.Cog):
                 section="Registro institucional", title="Documento atualizado", protocol=row["id"],
                 description=f"Situação: **{NAMES.get(document_status(row), 'Indisponível')}**",
             ))
-        await interaction.response.send_modal(Form("Gerenciar documento", (
-            ("codigo", "ID do documento", 40, 1), ("acao", "Suspender, reativar, revogar ou renovar", 15, 1),
-            ("dias", "Dias (0 para suspensão sem prazo)", 4, 1), ("motivo", "Justificativa", 250, 5),
-        ), manage))
+        fields = [("motivo", "Justificativa", 250, 5)]
+        if not selected:
+            fields[:0] = [("codigo", "ID do documento", 40, 1),
+                          ("acao", "Suspender, reativar, revogar ou renovar", 15, 1)]
+        if not selected or selected[1] in {"suspender", "renovar"}:
+            fields.insert(len(fields) - 1, ("dias", "Dias (0 para suspensão sem prazo)", 4, 1))
+        await interaction.response.send_modal(Form("Gerenciar documento", fields, manage))
 
     async def audit_change(self, interaction, row, action):
         LOG.info("[DOCUMENTOS] %s | protocolo=%s | autor=%s", action, row["id"], interaction.user.id)

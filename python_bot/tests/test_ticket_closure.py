@@ -136,6 +136,20 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
         view.update_controls()
         self.assertEqual([item.value for item in view.selector.options], ["51", "52"])
 
+    async def test_ticket_admin_ranking_reads_both_rating_formats(self):
+        founder = ctx(STAFF, FOUNDER_ROLE)
+        rows = self.state["ticketsV42"]["items"]
+        rows["42"].update(state="closed", closedAt=60_000, created=10_000, handler=str(STAFF),
+                          review={"stars": 5})
+        rows["43"] = {**rows["42"], "id": "43", "review": None, "rating": {"stars": 3}}
+        await self.cog.staff_ranking(founder)
+        view = founder.response.send_message.await_args.kwargs["view"]
+        self.assertEqual(view.children[0].accent_colour.value, 0x35A66F)
+        text = "\n".join(item.content for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+        self.assertIn(f"<@{STAFF}>", text)
+        self.assertIn("2 avaliação", text)
+        self.assertIn("⭐ 4.00", text)
+
     async def test_review_invite_and_result_survive_restart_and_keep_the_claiming_staff(self):
         handler = 333333333333333333
         get_ticket(self.state, "42")["handler"] = str(handler)

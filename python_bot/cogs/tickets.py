@@ -2,11 +2,11 @@ import asyncio
 import io
 import re
 import unicodedata
-from collections import defaultdict
 from contextlib import suppress
 from datetime import datetime, timezone
 from itertools import islice
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import discord
 from discord.ext import commands
@@ -15,6 +15,7 @@ from ..config import DEVELOPER_ID, GUILD_ID
 from ..panel_ui import NO_MENTIONS, legacy_panel_fields, panel_layout, send_panel
 from ..presentation import ACCENTS, COMMUNITY, display_time, embed_card
 from ..runtime_logging import LOG, LoggedView
+from .bank_ui import paginate
 from .discipline import DISCIPLINE_ROLES
 from .economy import Form, in_roles
 from .rg import CharacterError
@@ -32,6 +33,8 @@ CLOSE_RETRY_MS = 30_000
 CLOSE_JOB_BATCH = 10
 REVIEW_RETRY_MS = 60_000
 CHANNEL_CHECK_DELAYS = (0, 0.5, 1)
+TICKET_ZONE = ZoneInfo("America/Sao_Paulo")
+PRIORITIES = ("Baixa", "Normal", "Alta", "Urgente")
 ACTIVE_TICKET_STATES = {"creating", "open", "closing"}
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
 CATEGORY_CHANNELS = {
@@ -113,6 +116,14 @@ def save_review(state, ticket_id, reviewer, stars, reason):
         raise CharacterError("Selecione de 1 a 5 estrelas e informe o motivo.")
     row["review"].update(stars=stars, reason=reason, submittedAt=timestamp(), retryAt=0)
     return row
+
+
+def ticket_stars(row):
+    for key in ("review", "rating"):
+        rating = row.get(key)
+        if isinstance(rating, dict) and type(rating.get("stars")) is int and 1 <= rating["stars"] <= 5:
+            return rating["stars"]
+    return None
 
 
 def pending_reviews(state, now):
@@ -286,11 +297,11 @@ class TicketOpeningConfirmation(LoggedView):
 
 class TicketButton(
     discord.ui.DynamicItem[discord.ui.Button],
-    template=r"t42:(?P<action>rename|claim|close|reopen|retry):(?P<ticket>[0-9]+)",
+    template=r"t42:(?P<action>rename|claim|close|reopen|retry|manage):(?P<ticket>[0-9]+)",
 ):
     LABELS = {"rename": "Renomear ticket", "claim": "Assumir ticket", "close": "Fechar ticket",
-              "reopen": "Reabrir", "retry": "Sincronizar"}
-    ICONS = {"rename": "✏️", "claim": "🛡️", "close": "🔒", "reopen": "🔓", "retry": "🔄"}
+              "reopen": "Reabrir", "retry": "Sincronizar", "manage": "Gerenciar"}
+    ICONS = {"rename": "✏️", "claim": "🛡️", "close": "🔒", "reopen": "🔓", "retry": "🔄", "manage": "⚙️"}
 
     def __init__(self, action, ticket_id):
         self.action, self.ticket_id = action, ticket_id
@@ -391,7 +402,7 @@ class Tickets(commands.Cog):
 
     def controls(self, row):
         view = LoggedView(timeout=None)
-        actions = {"open": ("rename", "claim", "close"), "closed": ("reopen", "retry")}
+        actions = {"open": ("rename", "claim", "close", "manage"), "closed": ("reopen", "retry")}
         for action in actions.get(row["state"], ()):
             view.add_item(TicketButton(action, str(row["id"])))
         return view
@@ -818,6 +829,8 @@ class Tickets(commands.Cog):
             ), rename))
         if action == "close":
             return await self.close_form(interaction, ticket_id)
+        if action == "manage":
+            return await self.management_panel(interaction, ticket_id)
         if row["state"] == "closing":
             raise CharacterError("O fechamento já está agendado.")
         await interaction.response.defer(ephemeral=True, thinking=True)
@@ -829,7 +842,9 @@ class Tickets(commands.Cog):
             if action == "claim":
                 if row["state"] != "open" or row.get("handler"):
                     raise CharacterError("O ticket já tem responsável ou foi encerrado.")
-                row["handler"] = str(interaction.user.id)
+                if str(row["owner"]) == str(interaction.user.id):
+                    raise CharacterError("Outro membro da staff precisa assumir o atendimento.")
+                row.update(handler=str(interaction.user.id), claimedAt=timestamp())
             elif action == "reopen":
                 if row["state"] != "closed" or row.get("deletedAt"):
                     raise CharacterError("Apenas um ticket encerrado com canal existente pode ser reaberto.")
@@ -847,6 +862,69 @@ class Tickets(commands.Cog):
             section="Central de atendimento", title="✅ Atendimento atualizado", protocol=protocol(row),
             description=f"Consulte os controles atualizados em <#{row['channel']}>.", colour=ACCENTS["success"],
         ))
+
+    async def management_panel(self, interaction, ticket_id):
+        row = await self.checked_row(interaction, ticket_id)
+        if row["state"] != "open":
+            raise CharacterError("O atendimento foi encerrado.")
+        if str(row["owner"]) == str(interaction.user.id):
+            raise CharacterError("Outro membro da staff precisa gerenciar o seu atendimento.")
+        view = LoggedView(timeout=300)
+        owner = interaction.user.id
+
+        async def check(i):
+            if i.user.id == owner and in_roles(i, TICKET_STAFF):
+                return True
+            await respond(i, "Gerenciamento reservado à staff que abriu o painel.")
+            return False
+
+        view.interaction_check = check
+        card = embed_card(section="Central de atendimento", title="⚙️ Gerenciamento de atendimento",
+                          protocol=protocol(row), colour=0x35A66F,
+                          description=f"**Categoria:** {CATEGORIES[row['cat']]}\n"
+                                      f"**Prioridade:** {row.get('priority') or 'Normal'}\n"
+                                      f"**Responsável:** {f'<@{row["handler"]}>' if row.get('handler') else 'A definir'}")
+        priority = discord.ui.Select(placeholder="Alterar prioridade", row=0, options=[
+            discord.SelectOption(label=value) for value in PRIORITIES
+        ])
+        priority.callback = lambda i: self.update_assignment(i, ticket_id, priority=priority.values[0])
+        transfer = discord.ui.UserSelect(placeholder="Transferir para um membro da staff", row=1)
+        transfer.callback = lambda i: self.update_assignment(i, ticket_id, member_id=transfer.values[0].id)
+        release = discord.ui.Button(label="Liberar", row=2, disabled=not row.get("handler"))
+        release.callback = lambda i: self.update_assignment(i, ticket_id)
+        rename = discord.ui.Button(label="Renomear", row=2, emoji="✏️")
+        rename.callback = lambda i: self.action(i, ticket_id, "rename")
+        close = discord.ui.Button(label="Encerrar atendimento", row=2, style=discord.ButtonStyle.danger)
+        close.callback = lambda i: self.close_form(i, ticket_id)
+        for item in (priority, transfer, release, rename, close):
+            view.add_item(item)
+        await send_panel(interaction, card, view)
+
+    async def update_assignment(self, interaction, ticket_id, *, priority=None, member_id=None):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.lock:
+            row = await self.checked_row(interaction, ticket_id)
+            if row["state"] != "open":
+                raise CharacterError("O atendimento foi encerrado.")
+            if str(row["owner"]) == str(interaction.user.id):
+                raise CharacterError("Outro membro da staff precisa gerenciar o seu atendimento.")
+            if member_id is not None:
+                member = await interaction.guild.fetch_member(member_id)
+                if member.bot or str(member_id) == str(row["owner"]) or not any(
+                    role.id in TICKET_STAFF for role in member.roles
+                ):
+                    raise CharacterError("Selecione outro membro autorizado da staff.")
+            if priority is not None:
+                if priority not in PRIORITIES:
+                    raise CharacterError("Prioridade inválida.")
+                change = dict(priority=priority)
+            else:
+                change = dict(handler=str(member_id) if member_id is not None else None,
+                              claimedAt=timestamp() if member_id is not None else None)
+            await self.store.update(lambda state: get_ticket(state, ticket_id).update(change))
+            row.update(change)
+            await self.refresh(await self.channel(row["channel"]), row)
+        await self.management_panel(interaction, ticket_id)
 
     @staticmethod
     async def toggle_writing(channel, row, allowed):
@@ -867,8 +945,14 @@ class Tickets(commands.Cog):
         )
         active = sorted((row for row in entries if row["state"] == "open"),
                         key=lambda row: int(row["id"]), reverse=True)
-        for name, state in (("Abertos", "open"), ("Encerrando", "closing"), ("Encerrados", "closed")):
-            card.add_field(name=name, value=str(sum(row["state"] == state for row in entries)))
+        card.colour = 0x35A66F
+        card.add_field(name="📊 Visão geral", value=(
+            f"**Abertos:** `{len(active)}` • **Aguardando:** `{sum(not row.get('handler') for row in active)}`\n"
+            f"**Em atendimento:** `{sum(bool(row.get('handler')) for row in active)}` • "
+            f"**Encerrando:** `{sum(row['state'] == 'closing' for row in entries)}`\n"
+            f"**Encerrados:** `{sum(row['state'] in {'closed', 'deleted'} for row in entries)}` • "
+            f"**Avaliações:** `{sum(ticket_stars(row) is not None for row in entries)}`"
+        ), inline=False)
         if active:
             card.add_field(name="📋 Abertos por categoria", value="\n".join(
                 f"{label} · **{sum(row.get('cat') == kind for row in active)}**"
@@ -877,38 +961,71 @@ class Tickets(commands.Cog):
         view = TicketDashboard(self, interaction.user.id, card, active)
         await send_panel(interaction, view.card(), view)
 
-    async def staff_ranking(self, interaction, page=0, *, edit=False):
-        from .bank_ui import paginate
-
+    async def staff_ranking(self, interaction, page=0, *, edit=False, monthly=False):
         if not can_manage_panel(interaction):
             return await respond(interaction, "O ranking é exclusivo dos fundadores e do DEV.")
-        ratings = defaultdict(list)
+        month = datetime.now(TICKET_ZONE).strftime("%Y-%m")
+        stats = {}
         for row in tickets(await self.store.read())["items"].values():
-            stars = (row.get("review") or {}).get("stars")
-            if row.get("reviewHandler") and type(stars) is int and 1 <= stars <= 5:
-                ratings[row["reviewHandler"]].append(stars)
-        scores = [(staff, sum(notes) / len(notes), len(notes)) for staff, notes in ratings.items()]
-        scores.sort(key=lambda item: (-item[1], -item[2], str(item[0])))
-        rows, page, last = paginate(scores, page)
-        lines = [f"**{index}.** <@{staff}> • ⭐ {mean:.2f} • {count} avaliação(ões)"
-                 for index, (staff, mean, count) in enumerate(rows, page * 10 + 1)]
+            staff = row.get("reviewHandler") or row.get("handler") or row.get("closedBy")
+            closed = row.get("closedAt")
+            if not staff or not closed:
+                continue
+            if monthly and datetime.fromtimestamp(closed / 1000, TICKET_ZONE).strftime("%Y-%m") != month:
+                continue
+            score = stats.setdefault(str(staff), {"closed": 0, "stars": [], "minutes": []})
+            score["closed"] += 1
+            if start := row.get("claimedAt") or row.get("created"):
+                score["minutes"].append(max(0, closed - start) / 60_000)
+            stars = ticket_stars(row)
+            if stars:
+                score["stars"].append(stars)
+        scores = []
+        for staff, stat in stats.items():
+            notes, minutes = stat["stars"], stat["minutes"]
+            scores.append((staff, stat["closed"], sum(notes) / len(notes) if notes else 0,
+                           len(notes), sum(minutes) / len(minutes) if minutes else None))
+        scores.sort(key=lambda item: (-item[1], -item[2], item[0]))
+        rows, page, last = paginate(scores, page, 8)
+        lines = [
+            f"**{index}.** <@{staff}> • **{closed}** atendimento(s)\n"
+            f"-# {'⭐ ' + format(mean, '.2f') if count else 'Sem avaliações'} • "
+            f"{count} avaliação(ões) • {'Tempo médio: ' + str(round(minutes)) + ' min' if minutes is not None else 'Tempo indisponível'}"
+            for index, (staff, closed, mean, count, minutes) in enumerate(rows, page * 8 + 1)
+        ]
         card = embed_card(section="Central de atendimento", title="🏆 Ranking de atendimento", colour=0x35A66F,
-                          description=f"Página {page + 1}/{last + 1} • Classificação pela média das avaliações.")
-        card.add_field(name="Avaliações por atendente", value="\n".join(lines) or "Ainda não há avaliações.", inline=False)
-        view = LoggedView(timeout=300)
-
-        async def check(i):
-            if i.user.id == interaction.user.id and can_manage_panel(i):
-                return True
-            await respond(i, "O ranking é exclusivo dos fundadores e do DEV.")
-            return False
-
-        view.interaction_check = check
+                          description=f"**{'Este mês' if monthly else 'Todo o período'}** • Página {page + 1}/{last + 1}")
+        card.add_field(name="Atendimentos por staff", value="\n\n".join(lines) or "Nenhum atendimento registrado.", inline=False)
+        view = TicketAdminResults(interaction.user.id)
         for label, new_page in (("Anterior", page - 1), ("Próxima", page + 1)):
             if 0 <= new_page <= last:
-                button = discord.ui.Button(label=label)
-                button.callback = lambda i, target=new_page: self.staff_ranking(i, target, edit=True)
-                view.add_item(button)
+                view.button(label, lambda i, target=new_page: self.staff_ranking(i, target, edit=True, monthly=monthly))
+        view.button("Todo o período" if monthly else "Este mês",
+                    lambda i: self.staff_ranking(i, edit=True, monthly=not monthly))
+        await send_panel(interaction, card, view, edit=edit)
+
+    async def history(self, interaction, page=0, *, edit=False):
+        if not can_manage_panel(interaction):
+            return await respond(interaction, "O histórico é exclusivo dos fundadores e do DEV.")
+        entries = sorted((row for row in tickets(await self.store.read())["items"].values()
+                          if row.get("state") in {"closed", "deleted"}),
+                         key=lambda row: (row.get("closedAt") or 0, int(row["id"])), reverse=True)
+        rows, page, last = paginate(entries, page, 8)
+        card = embed_card(section="Central de atendimento", title="📁 Histórico de tickets", colour=0x35A66F,
+                          description=f"**{len(entries)} encerrados** • Página {page + 1}/{last + 1}")
+        for row in rows:
+            staff = row.get("reviewHandler") or row.get("handler") or row.get("closedBy")
+            channel = f"<#{row['channel']}>" if row.get("channel") and not (row.get("deletedAt") or row.get("state") == "deleted") else "Canal excluído"
+            card.add_field(name=f"{protocol(row)} • {CATEGORIES.get(row.get('cat'), 'Atendimento')}",
+                           value=f"<@{row['owner']}> • {channel}\n"
+                                 + (f"**Responsável:** <@{staff}> • " if staff else "")
+                                 + (f"**{display_time(row['closedAt'])}**" if row.get("closedAt") else "Sem data"), inline=False)
+        if not rows:
+            card.add_field(name="Encerramentos", value="Nenhum ticket encerrado.", inline=False)
+        view = TicketAdminResults(interaction.user.id)
+        for label, new_page in (("Anterior", page - 1), ("Próxima", page + 1)):
+            if 0 <= new_page <= last:
+                view.button(label, lambda i, target=new_page: self.history(i, target, edit=True))
         await send_panel(interaction, card, view, edit=edit)
 
     async def publish_panel(self, interaction):
@@ -921,7 +1038,11 @@ class Tickets(commands.Cog):
         card.add_field(name="📂 Categorias de atendimento", value="\n".join(
             f"> **{label}** — {CATEGORY_GUIDE[kind]}" for kind, label in CATEGORIES.items()
         ), inline=False)
-        card.add_field(name="🔒 Atendimento privado", value="Escolha a categoria correspondente. Cada pessoa pode manter um ticket aberto por categoria.", inline=False)
+        card.add_field(name="📢 Orientações de atendimento", value=(
+            "> • Escolha a categoria correspondente à sua solicitação.\n"
+            "> • Descreva a situação com clareza e envie anexos quando necessário.\n"
+            "> • O atendimento é privado e cada pessoa pode manter um ticket aberto por categoria."
+        ), inline=False)
         card.set_footer(text="Gramado Brasil Roleplay • Central de Suporte")
         async with self.lock:
             message_id = tickets(await self.store.read()).get("panel")
@@ -936,6 +1057,23 @@ class Tickets(commands.Cog):
                 message = await channel.send(view=view, allowed_mentions=NO_MENTIONS)
                 await self.store.update(lambda state: tickets(state).update(panel=str(message.id)))
         await respond(interaction, f"Painel disponível em {message.jump_url}.")
+
+
+class TicketAdminResults(LoggedView):
+    def __init__(self, owner):
+        super().__init__(timeout=300)
+        self.owner = owner
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.owner and can_manage_panel(interaction):
+            return True
+        await respond(interaction, "Painel exclusivo dos fundadores e do DEV.")
+        return False
+
+    def button(self, label, callback):
+        item = discord.ui.Button(label=label)
+        item.callback = callback
+        self.add_item(item)
 
 
 class TicketDashboard(LoggedView):
@@ -1008,3 +1146,8 @@ class TicketDashboard(LoggedView):
     @discord.ui.button(label="Ranking de atendimento", emoji="🏆", row=1)
     async def ranking(self, interaction, _):
         await self.cog.staff_ranking(interaction)
+
+
+    @discord.ui.button(label="Histórico", emoji="📁", row=1)
+    async def history(self, interaction, _):
+        await self.cog.history(interaction)

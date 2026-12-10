@@ -65,7 +65,7 @@ class AdminBank:
             (("Publicar banco", self.publish_bank, PRIMARY), ("Ver empresas", self.companies, PRIMARY),
              ("Consultar contas", self.staff_accounts, PRIMARY)),
             (("Pagar assalto RP", self.faction_rewards(), PRIMARY), ("Adicionar dinheiro", self.adjust_form(True), SUCCESS),
-             ("Remover conta", self.remove_account_form(), DANGER)),
+             ("Remover conta", lambda j: self.staff_accounts(j, closing=True), DANGER)),
             (("Gerenciar comunicados", self.bank_notices, PRIMARY), ("Atualizar painel", self.staff, discord.ButtonStyle.secondary)),
             (("Gerenciar investimentos", self.staff_markets, PRIMARY), ("Gerenciar salários", self.staff_salary, PRIMARY),
              ("Gerenciar cassino", self.staff_casino, PRIMARY)),
@@ -78,7 +78,7 @@ class AdminBank:
                 card.button(label, action, style=style)
         await present(i, card, edit=True)
 
-    async def staff_accounts(self, i, page=0, faction=False):
+    async def staff_accounts(self, i, page=0, faction=False, *, closing=False):
         self.require(i, ECON_ADMIN)
         e = economy(await self.store.read())
         accounts = sorted(e["contas"].items(), key=lambda item: (str(item[1]["nome"]).casefold(), item[0]))
@@ -89,12 +89,29 @@ class AdminBank:
         lines = [f"**{text_value(a['nome'])}** • {mention_character(key)} • `{a['numero']}`\n"
                  f"-# Personagem {owner_and_slot(key)[1]} • `{funds(a.get('sujo', 0) if faction else available(a))}`"
                  for key, a in rows]
-        card = self.card(i, ADMIN, "🎭 Carteiras de facção" if faction else "🔍 Contas pessoais",
-                         ("\n".join(lines) or "Nenhuma conta cadastrada.") + f"\n-# Página {page+1}/{last+1}", roles=ECON_ADMIN)
+        title = "🎭 Carteiras de facção" if faction else (
+            "Banrisul RP | Remover conta" if closing else "Banrisul RP | Consultar contas"
+        )
+        description = "Selecione a conta que deseja encerrar. Será exigida justificativa e confirmação." if closing else (
+            "Selecione um titular para visualizar o saldo bancário e a carteira de facção, separadamente."
+        )
+        card = self.card(i, ADMIN, title,
+                         f"**{len(accounts)} conta(s) aberta(s)** • Página {page + 1}/{last + 1}\n{description}\n\n"
+                         + ("\n".join(lines) or "Nenhum jogador possui conta bancária cadastrada."),
+                         roles=ECON_ADMIN, colour=0x244D86)
         if rows:
-            card.select([(k, a["nome"], a["numero"]) for k, a in rows],
-                        lambda j, key: self.inspect_account(j, key, str(dict(rows)[key]["numero"]), faction))
-        navigation(card, lambda j, p: self.staff_accounts(j, p, faction), self.staff, page, last)
+            choices = dict(rows)
+
+            async def choose(j, key):
+                number = str(choices[key]["numero"])
+                if closing:
+                    await self.remove_account_form(target=(key, number))(j)
+                else:
+                    await self.inspect_account(j, key, number, faction)
+
+            card.select([(key, account["nome"], f"Conta {account['numero']} • Personagem {owner_and_slot(key)[1]} • RG {account['rg']}")
+                         for key, account in rows], choose, placeholder="Escolha uma conta cadastrada")
+        navigation(card, lambda j, p: self.staff_accounts(j, p, faction, closing=closing), self.staff, page, last)
         await present(i, card, edit=True)
 
     async def inspect_account(self, i, key, number, faction=False):
@@ -180,18 +197,22 @@ class AdminBank:
         return self.form(title, (("conta", "Conta pessoal ou ID da empresa", 35, 1),
                                  ("valor", "Valor em R$", 25, 1), ("motivo", "Justificativa", 250, 5)), prepare, roles=ECON_ADMIN)
 
-    def remove_account_form(self):
+    def remove_account_form(self, *, target=None):
         async def prepare(i, fields):
-            key, a = account_by_number(economy(await self.store.read()), fields["conta"])
+            key, a = account_by_number(economy(await self.store.read()), target[1] if target else fields["conta"])
             number, reason = str(a["numero"]), fields["motivo"]
+            if target and target != (key, number):
+                raise CharacterError("A conta selecionada mudou. Atualize o painel.")
             await self.confirm(i, ADMIN, "Encerrar conta pessoal",
                                f"**{text_value(a['nome'])}** • `{number}` • Saldo `{funds(a['saldo'])}`\n"
                                f"Saldos, posições e operações da conta serão encerrados. O RG e os recibos serão preservados.\n"
                                f"**Motivo:** {text_value(reason, 250)}",
                                lambda actor, state: close_account(state, key, number, str(actor.user.id), reason),
                                roles=ECON_ADMIN, back=self.staff, destructive=True, backup="encerramento de conta RP")
-        return self.form("Encerrar conta pessoal", (("conta", "Número da conta pessoal", 30, 1),
-                                                   ("motivo", "Motivo do encerramento", 250, 5)), prepare, roles=ECON_ADMIN)
+        fields = [("motivo", "Motivo do encerramento", 250, 5)]
+        if not target:
+            fields.insert(0, ("conta", "Número da conta pessoal", 30, 1))
+        return self.form("Encerrar conta pessoal", fields, prepare, roles=ECON_ADMIN)
 
     def remove_faction_form(self, key, number):
         async def prepare(i, fields):

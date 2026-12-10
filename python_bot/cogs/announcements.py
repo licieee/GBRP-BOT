@@ -203,7 +203,7 @@ class Announcements(commands.Cog):
     def prune(self):
         now = monotonic()
         for key, draft in list(self.drafts.items()):
-            if not draft.lock.locked() and now - draft.touched >= DRAFT_TTL:
+            if not draft.lock.locked() and now >= draft.touched + DRAFT_TTL:
                 del self.drafts[key]
 
     @tasks.loop(minutes=1)

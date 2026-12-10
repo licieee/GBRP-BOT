@@ -105,8 +105,8 @@ class OrganizationBank:
         if can_manage:
             card.button("Transferir PIX", lambda j: self.pix_targets(j, cid, str(c.get("numero", cid)), company=True),
                         emoji="💸", style=PRIMARY, disabled=status != "ativa")
-            card.button("Gerenciar membros", self.members_form(cid), emoji="👥")
-            card.button("Solicitar dividendos", self.dividend_form(cid), emoji="📈",
+            card.button("Gerenciar membros", lambda j: self.company_members(j, cid), emoji="👥")
+            card.button("Pedir dividendos", self.dividend_form(cid), emoji="📈",
                         disabled=not c.get("ticker") or status != "ativa")
         if in_roles(i, ECON_ADMIN):
             card.button("Configurar empresa", self.edit_company(cid), emoji="⚙️")
@@ -114,9 +114,28 @@ class OrganizationBank:
         navigation(card, lambda j, _: self.company(j, cid), self.companies)
         await present(i, card, edit=True)
 
-    def members_form(self, cid):
+    async def company_members(self, i, cid):
+        e = economy(await self.store.read())
+        c = self.company_permission(i, e, cid, sensitive=True)
+        members = c.get("membros") or []
+        lines = "\n".join(f"{index}. <@{uid}>" for index, uid in enumerate(members, 1))
+        card = self.card(i, "Empresas RP", "Empresa RP | Membros da organização", (
+            f"**Empresa:** {text_value(c['nome'])}\n**Proprietário:** <@{c['owner']}>\n"
+            f"**Membros cadastrados:** {len(members)}/25\n\n"
+            + (lines or "Nenhum membro cadastrado.") + "\n\n"
+            "## Permissões\nMembros autorizados podem participar de operações RP. "
+            "As permissões de PIX empresarial e gestão pertencem ao proprietário."
+        ), colour=0x245A83, roles=ECON_ADMIN | {ENTREPRENEUR})
+        card.button("Adicionar membros", self.members_form(cid, operation="adicionar"), style=SUCCESS)
+        card.button("Remover membros", self.members_form(cid, operation="remover"), style=DANGER, disabled=not members)
+        card.new_row()
+        card.button("Outras empresas", self.companies)
+        card.button("Voltar", lambda j: self.company(j, cid))
+        await present(i, card, edit=True)
+
+    def members_form(self, cid, *, operation=None):
         async def change(i, fields):
-            action = fields["acao"].casefold()
+            action = operation or fields["acao"].casefold()
             uid = fields["membro"].removeprefix("<@").removeprefix("!").removesuffix(">")
             if action not in {"adicionar", "remover"} or not uid.isascii() or not uid.isdigit() or not 15 <= len(uid) <= 20:
                 raise CharacterError("Informe adicionar ou remover e o ID de um membro do servidor.")
@@ -141,9 +160,10 @@ class OrganizationBank:
             await self.receipt(i, "Empresas RP", receipt, back=lambda j: self.company(j, cid))
             await self.audit_receipt(i, receipt)
 
-        return self.form("Membros autorizados", (
-            ("acao", "Digite adicionar ou remover", 10, 5), ("membro", "ID Discord do membro", 23, 15),
-        ), change)
+        fields = [("membro", "ID ou menção do membro", 30, 15)]
+        if not operation:
+            fields.insert(0, ("acao", "Adicionar ou remover", 15, 7))
+        return self.form("Gerenciar membros", fields, change, roles=ECON_ADMIN | {ENTREPRENEUR})
 
     def dividend_form(self, cid):
         async def prepare(i, fields):

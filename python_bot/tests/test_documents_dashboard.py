@@ -28,7 +28,9 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
     def interaction(self, *role_ids):
         return SimpleNamespace(
             guild_id=GUILD_ID, user=SimpleNamespace(id=222, roles=[SimpleNamespace(id=r) for r in role_ids]),
-            response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), is_done=lambda: False),
+            response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock(),
+                                     is_done=lambda: False),
+            message=None,
             edit_original_response=AsyncMock(),
         )
 
@@ -50,6 +52,21 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         outsider.response.send_message.assert_awaited_once_with(
             "Sem autorização para administrar documentos.", ephemeral=True,
         )
+
+    async def test_permit_selection_binds_the_exact_rg_until_commit(self):
+        police = self.interaction(PF)
+        await self.cog.select_permit_profile(police, OWNER)
+        payload = police.response.edit_message.await_args.kwargs
+        self.assertEqual(payload["view"].children[0].accent_colour.value, 0x1F3A70)
+        choose = next(item for item in payload["view"].walk_children()
+                      if isinstance(item, discord.ui.Button) and item.label.startswith("Personagem 1"))
+        await choose.callback(police)
+        modal = police.response.send_modal.await_args.args[0]
+        self.assertEqual(set(modal.fields), {"dias", "motivo"})
+        self.store.state["rgs"][str(OWNER)]["numero"] = "RG2"
+        with self.assertRaisesRegex(CharacterError, "aprovado e atual"):
+            await modal.callback(police, {"dias": "30", "motivo": "Fundamentação RP"})
+        self.assertEqual(len(self.store.state["documentos"]), 1)
 
     async def test_permit_issue_and_status_change_register_audit(self):
         police = self.interaction(PF)

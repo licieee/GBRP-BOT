@@ -211,15 +211,21 @@ class RGPanel(LoggedView):
         for slot in (1, 2):
             key = slot_key(interaction.user.id, slot)
             pending = data.get("rg_pendentes", {}).get(key)
-            state = "RG cadastrado" if key in data["rgs"] else "Em análise" if pending else "Disponível"
-            lines.append(f"**Personagem {slot}** — {state}")
-            if state == "Disponível":
+            registered = data["rgs"].get(key)
+            if registered:
+                summary = f"{discord.utils.escape_markdown(str(registered.get('nome') or 'Cidadão'))[:100]} • RG `{registered['numero']}`"
+            else:
+                summary = "Pedido em análise" if pending else "Disponível para cadastro"
+            lines.append(f"**Personagem {slot}** — {summary}")
+            if not registered and not pending:
                 button = discord.ui.Button(label=f"Fazer RG {slot}", style=discord.ButtonStyle.primary)
                 button.callback = self.cog.start_slot(interaction.user.id, key)
                 buttons.append(button)
         for button in buttons:
             view.add_item(button)
-        await send_panel(interaction, panel_embed("🪪 Escolha o personagem", "\n".join(lines)), view)
+        card = panel_embed("🪪 Registro de personagens",
+                           "\n\n".join(lines) + "\n\nCada personagem possui RG e CPF próprios. Use somente dados do RP.")
+        await send_panel(interaction, card, view)
 
 
 class ReviewRG(LoggedView):

@@ -429,7 +429,7 @@ class Discipline(commands.Cog):
                 attach(stack.enter_context(io.BytesIO("\n".join(long_links).encode())), "links-das-provas.txt")
             yield files
 
-    async def manage_form(self, interaction, action):
+    async def manage_form(self, interaction, action, *, target=None):
         if not management_access(interaction):
             return await respond(interaction, "Apenas a staff pode gerenciar punições.")
         from .economy import Form
@@ -438,9 +438,9 @@ class Discipline(commands.Cog):
                 raise DisciplineError("Acesso negado.")
             async with self.lock:
                 data = await self.store.read()
-                code = fields["codigo"].upper()
+                code, owner = target or (fields["codigo"].upper(), None)
                 row = discipline(data)["registros"].get(code)
-                if not row or status(row) not in {"Ativa", "Cumprida"}:
+                if not row or (owner is not None and str(row.get("alvo")) != str(owner)) or status(row) not in {"Ativa", "Cumprida"}:
                     return await respond(i, "Punição indisponível para essa ação.")
                 suspension = row["tipo"] == "suspensao" and status(row) == "Ativa"
                 if action == "archive" and suspension:
@@ -466,9 +466,11 @@ class Discipline(commands.Cog):
                 await manage(i, fields)
             except DisciplineError as error:
                 await respond(i, str(error))
-        await interaction.response.send_modal(Form("Gerenciar punição", (
-            ("codigo", "Código do registro", 30, 1), ("motivo", "Motivo da ação", 700, 8),
-        ), checked))
+        fields = [("motivo", "Motivo da ação", 700, 8)]
+        if not target:
+            fields.insert(0, ("codigo", "Código do registro", 30, 1))
+        label = "Arquivar" if action == "archive" else "Revogar"
+        await interaction.response.send_modal(Form(f"{label} punição", fields, checked))
 
     @staticmethod
     async def remove_suspension(guild, row):
@@ -791,14 +793,62 @@ class DisciplinePanel(LoggedView):
         await send_panel(interaction, embed_card(section="Registro disciplinar", title="📚 Consultar histórico",
                                                  description="Selecione o membro cujo histórico deseja consultar."), view)
 
+    async def choose_record(self, interaction, action, *, edit=False):
+        if not management_access(interaction) or interaction.user.id != self.owner:
+            return await respond(interaction, "Painel de outra pessoa ou sem permissão.")
+        view = LoggedView(timeout=300)
+        view.interaction_check = self.interaction_check
+        user = discord.ui.UserSelect(placeholder="Selecione o membro")
+        user.callback = lambda i: self.record_choices(i, user.values[0].id, action)
+        view.add_item(user)
+        code = discord.ui.Button(label="Gerenciar por protocolo", emoji="🔎")
+        code.callback = lambda i: self.cog.manage_form(i, action)
+        view.add_item(code)
+        label = "Arquivar punição" if action == "archive" else "Revogar punição"
+        card = embed_card(section="Registro disciplinar", colour=0x285C82, title=f"👤 {label}",
+                          description="Escolha a pessoa para continuar.")
+        await send_panel(interaction, card, view, edit=edit)
+
+    async def record_choices(self, interaction, owner, action, page=0):
+        from .bank_ui import paginate
+
+        if not management_access(interaction) or interaction.user.id != self.owner:
+            return await respond(interaction, "Painel de outra pessoa ou sem permissão.")
+        records, _ = visible_history(await self.cog.store.read(), owner)
+        valid = [row for row in records if status(row) in {"Ativa", "Cumprida"}
+                 and not (action == "archive" and row.get("tipo") == "suspensao" and status(row) == "Ativa")]
+        rows, page, last = paginate(valid, page, 15)
+        view = LoggedView(timeout=300)
+        view.interaction_check = self.interaction_check
+        if rows:
+            menu = discord.ui.Select(placeholder="Selecione a punição", options=[
+                discord.SelectOption(label=f"{row['id']} • {penalty_label(row)}"[:100], value=str(row["id"]),
+                                     description=str(row.get("motivo") or "—")[:100])
+                for row in rows
+            ])
+            menu.callback = lambda i: self.cog.manage_form(i, action, target=(menu.values[0], owner))
+            view.add_item(menu)
+        for label, dest in (("Anterior", page - 1), ("Próxima", page + 1)):
+            if 0 <= dest <= last:
+                button = discord.ui.Button(label=label)
+                button.callback = lambda i, p=dest: self.record_choices(i, owner, action, p)
+                view.add_item(button)
+        back = discord.ui.Button(label="Voltar", emoji="↩️")
+        back.callback = lambda i: self.choose_record(i, action, edit=True)
+        view.add_item(back)
+        text = "\n".join(f"`{row['id']}` • {penalty_label(row)} • {status(row)}" for row in rows)
+        card = embed_card(section="Registro disciplinar", colour=0x285C82, title="⚖️ Selecionar punição",
+                          description=f"**Membro:** <@{owner}> • Página {page + 1}/{last + 1}\n\n"
+                                      + (text or "Nenhuma punição disponível para esta ação."))
+        await send_panel(interaction, card, view, edit=True)
+
     @discord.ui.button(label="Revogar", style=discord.ButtonStyle.danger)
     async def revoke(self, interaction, _):
-        await self.cog.manage_form(interaction, "revoke")
+        await self.choose_record(interaction, "revoke")
 
     @discord.ui.button(label="Arquivar")
     async def archive(self, interaction, _):
-        await self.cog.manage_form(interaction, "archive")
-
+        await self.choose_record(interaction, "archive")
 
     @discord.ui.button(label="Atualizar", emoji="🔄")
     async def refresh(self, interaction, _):
