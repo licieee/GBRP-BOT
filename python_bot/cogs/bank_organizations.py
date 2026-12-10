@@ -2,12 +2,12 @@
 
 from ..presentation import display_time
 from .bank_operations import (
-    CONVERTING, cancel_conversion, company_access, company_for, faction_suspended, personal_account,
-    request_dividend, start_conversion,
+    CONVERTING, cancel_conversion, company_access, company_for, conversion_company_access, faction_suspended,
+    personal_account, request_dividend, start_conversion,
 )
 from .bank_ui import BankCard, DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import ECON_ADMIN, ENTREPRENEUR, FACTION, available, bank_history, cents, company_status, economy, funds, in_roles, ledger, locked, statement_file
-from .rg import CharacterError, mention_character
+from .rg import CharacterError
 from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
 
 
@@ -250,53 +250,17 @@ class OrganizationBank:
         async def home(j):
             await self.faction(j, key, number)
 
-        async def prepare(j, fields):
-            cid, amount = fields["empresa"].upper(), cents(fields["valor"])
-            current = await self.store.read()
-            live = self.check_faction_account(j, current, key, number)
-            if locked(live) or faction_suspended(current, key, timestamp()):
-                raise CharacterError("Esta carteira está bloqueada para novas operações.")
-            if amount > (live.get("sujo") or 0):
-                raise CharacterError("Créditos de facção insuficientes.")
-            current_fee = economy(current)["config"].get("taxaLavagem", 15)
-
-            def create(actor, new_state):
-                self.check_faction_account(actor, new_state, key, number)
-                current_e = economy(new_state)
-                if current_e["config"].get("taxaLavagem", 15) != current_fee:
-                    raise CharacterError("A taxa da carteira mudou. Atualize o painel.")
-                row = start_conversion(new_state, key, number, cid, amount, str(actor.user.id), timestamp())
-                return ledger(current_e, "operacao_rp_iniciada", key, 0, conta=number, operacao=row["id"],
-                              empresa=cid, motivo=f"Processamento RP de {funds(amount)}")
-
-            await self.confirm(j, "Facções RP", "Confirmar conversão RP",
-                               f"Organização RP `{cid}` • Créditos `{funds(amount)}` • Taxa {current_fee}%\n"
-                               f"Crédito virtual previsto `{funds(amount * (100-current_fee)//100)}` em 3 etapas.",
-                               create, roles={FACTION}, back=home)
-
         if active:
             card.button("Acompanhar operação", lambda j: self.faction_progress(j, key, number), emoji="⏳", style=PRIMARY)
         else:
-            form = self.form("Conversão de créditos RP", (
-                ("empresa", "ID da empresa RP", 30, 4), ("valor", "Valor em créditos RP", 25, 1),
-            ), prepare, roles={FACTION})
-
-            async def open_form(j):
-                data = await self.store.read()
-                current = self.check_faction_account(j, data, key, number)
-                if locked(current) or faction_suspended(data, key, timestamp()):
-                    raise CharacterError("Esta carteira está bloqueada para novas operações.")
-                if any(r.get("status") in CONVERTING for r in faction_jobs(economy(data), key, current)):
-                    raise CharacterError("Já existe uma operação em andamento. Atualize seu painel.")
-                await form(j)
-
-            card.button("Lavagem RP", open_form, emoji="💸", style=SUCCESS, disabled=blocked)
+            card.button("Lavagem RP", lambda j: self.faction_conversion_companies(j, key, number),
+                        emoji="💸", style=SUCCESS, disabled=blocked)
 
         async def instructions(j):
             self.check_faction_account(j, await self.store.read(), key, number)
             help_card = self.card(j, "Facções RP", "📘 Créditos de eventos RP",
                                   f"As recompensas são registradas pela staff. A conversão usa apenas créditos internos do RP. "
-                                  f"A taxa atual neste painel é {fee}%. Use o ID de uma organização RP da qual você faça parte. "
+                                  f"A taxa atual neste painel é {fee}%. Selecione uma empresa em que você seja titular ou membro. "
                                   "Etapas pendentes ficam retidas enquanto houver bloqueio ou suspensão.", roles={FACTION})
             help_card.button("Voltar", home, emoji="↩️")
             await present(j, help_card, edit=True)
@@ -307,6 +271,63 @@ class OrganizationBank:
         if sum(not item.get("carteiraFaccaoRemovidaEm") for _, _, item in faction_profiles(state, owner)) > 1:
             card.button("Trocar personagem", lambda j: self.faction_characters(j, choose=True), emoji="🪪")
         await present(i, card, edit=True)
+
+    def check_conversion_wallet(self, actor, state, key, number):
+        account = self.check_faction_account(actor, state, key, number)
+        if locked(account) or faction_suspended(state, key, timestamp()):
+            raise CharacterError("Esta carteira está bloqueada para novas operações.")
+        if any(row.get("status") in CONVERTING for row in faction_jobs(economy(state), key, account)):
+            raise CharacterError("Já existe uma operação em andamento. Atualize seu painel.")
+        return account
+
+    async def faction_conversion_companies(self, i, key, number, page=0):
+        state = await self.store.read()
+        account = self.check_conversion_wallet(i, state, key, number)
+        entries = [
+            (cid, company["nome"], access.capitalize())
+            for cid, company in economy(state)["empresas"].items()
+            if (access := conversion_company_access(company, i.user.id))
+        ]
+        rows, page, last = paginate(sorted(entries, key=lambda entry: (entry[1].casefold(), entry[0])), page, 25)
+        details = (f"Escolha uma empresa pelo nome. Página {page + 1}/{last + 1}." if rows
+                   else "Nenhuma empresa ativa vinculada a você como titular ou membro.")
+        card = self.card(i, "Facções RP", "🏢 Escolher empresa para conversão RP",
+                         f"**Saldo disponível** `{funds(account.get('sujo') or 0)}`\n\n{details}", roles={FACTION})
+        if rows:
+            card.select(rows, lambda j, cid: self.faction_conversion_form(key, number, cid)(j),
+                        placeholder="Selecione a empresa pelo nome")
+        navigation(card, lambda j, p: self.faction_conversion_companies(j, key, number, p),
+                   lambda j: self.faction(j, key, number), page, last)
+        await present(i, card, edit=True)
+
+    def faction_conversion_form(self, key, number, cid):
+        async def prepare(i, fields):
+            amount = cents(fields["valor"])
+            state = await self.store.read()
+            account = self.check_conversion_wallet(i, state, key, number)
+            e = economy(state)
+            company = e["empresas"].get(cid)
+            if not conversion_company_access(company, i.user.id):
+                raise CharacterError("A empresa selecionada está indisponível para conversão RP.")
+            if amount > (account.get("sujo") or 0):
+                raise CharacterError("Créditos de facção insuficientes.")
+            fee = e["config"].get("taxaLavagem", 15)
+
+            def create(actor, current):
+                self.check_faction_account(actor, current, key, number)
+                live = economy(current)
+                if live["config"].get("taxaLavagem", 15) != fee:
+                    raise CharacterError("A taxa da carteira mudou. Atualize o painel.")
+                row = start_conversion(current, key, number, cid, amount, str(actor.user.id), timestamp())
+                return ledger(live, "operacao_rp_iniciada", key, 0, conta=number, operacao=row["id"],
+                              empresa=cid, nomeEmpresa=row["empresaNome"], motivo=f"Processamento RP de {funds(amount)}")
+
+            await self.confirm(i, "Facções RP", "Confirmar conversão RP",
+                               f"**Empresa** {text_value(company['nome'])}\n**Créditos** `{funds(amount)}` • **Taxa** {fee}%\n"
+                               f"Crédito virtual previsto `{funds(amount * (100-fee)//100)}` em 3 etapas.",
+                               create, roles={FACTION}, back=lambda j: self.faction(j, key, number))
+
+        return self.form("Conversão de créditos RP", (("valor", "Valor em créditos RP", 25, 1),), prepare, roles={FACTION})
 
     async def faction_progress(self, i, key, number):
         state = await self.store.read()
