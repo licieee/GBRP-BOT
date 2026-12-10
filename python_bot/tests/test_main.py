@@ -104,12 +104,38 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                 store = AsyncMock()
                 store.read.return_value = {"rgs": {}}
                 async with GBRPBot(store) as bot:
-                    with patch.object(bot.tree, "fetch_commands", AsyncMock(return_value=[old_ssu, old_vote, unrelated])), patch.object(
+                    with patch.object(bot.tree, "fetch_commands", AsyncMock(side_effect=[[old_ssu, old_vote, unrelated], []])), patch.object(
                         bot.http, "upsert_guild_command", AsyncMock(side_effect=publish),
                     ), self.assertLogs("GBRP.Bot", level="INFO"):
                         await bot.setup_hook()
                 self.assertEqual(retired, [] if failure else ["sessao", "delete", "delete"])
                 unrelated.delete.assert_not_awaited()
+
+    async def test_startup_checks_global_session_groups_and_preserves_unrelated_options(self):
+        def option(name):
+            return SimpleNamespace(name=name, type=discord.AppCommandOptionType.subcommand, options=[])
+
+        keep = option("status")
+        old_ssu = SimpleNamespace(name="ssu", type=discord.AppCommandType.chat_input, guild_id=None,
+                                  options=[option("on"), option("off"), keep], delete=AsyncMock(), edit=AsyncMock())
+        old_vote = SimpleNamespace(name="votacao", type=discord.AppCommandType.chat_input, guild_id=None,
+                                   options=[option("manual"), option("cancelar")], delete=AsyncMock())
+        unrelated = SimpleNamespace(name="painel", type=discord.AppCommandType.chat_input, guild_id=None,
+                                    options=[option("rg")], delete=AsyncMock(), edit=AsyncMock())
+        fetch = AsyncMock(side_effect=[[], [old_ssu, old_vote, unrelated]])
+        store = AsyncMock()
+        store.read.return_value = {"rgs": {}}
+        async with GBRPBot(store) as bot:
+            with patch.object(bot.tree, "fetch_commands", fetch), patch.object(bot.http, "upsert_guild_command", AsyncMock()):
+                await bot.setup_hook()
+
+        self.assertEqual(fetch.await_args_list[0].kwargs, {"guild": GUILD})
+        self.assertEqual(fetch.await_args_list[1].kwargs, {})
+        old_ssu.edit.assert_awaited_once_with(options=[keep])
+        old_ssu.delete.assert_not_awaited()
+        old_vote.delete.assert_awaited_once()
+        unrelated.delete.assert_not_awaited()
+        unrelated.edit.assert_not_awaited()
 
     async def test_unported_command_gets_ephemeral_reply(self):
         bot = GBRPBot(None)

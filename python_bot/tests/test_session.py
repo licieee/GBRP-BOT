@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import discord
 
 from python_bot.cogs.rg import CharacterError
-from python_bot.cogs.session import STAFF_ONLY, Session, poll_fields, weather
+from python_bot.cogs.session import BALLOT_OPEN, STAFF_ONLY, Session, SessionPanel, change_session, poll_fields, weather
 from python_bot.cogs.session_cards import CLOSED_RED, EMBED_VERSION, OPEN_GREEN, VOTING_BLUE
 from python_bot.config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
 
@@ -59,6 +59,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(delete=delete, edit=edit)
 
         channel = Mock(spec=discord.TextChannel)
+        channel.id = channel_id
         channel.guild = SimpleNamespace(id=GUILD_ID, icon=SimpleNamespace(url="https://cdn.example/brasao.png"))
         channel.history = history
         channel.send = AsyncMock(side_effect=send)
@@ -94,6 +95,31 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await modal.callback(denied, POLL_INPUT)
         denied.edit_original_response.assert_awaited_with(content=STAFF_ONLY)
         self.assertEqual(self.state, self.initial)
+
+    async def test_stale_panel_rejects_an_open_vote_before_showing_the_modal(self):
+        panel = SessionPanel(self.cog)
+        staff = self.interaction(staff=True)
+        change_session(self.state, "votacao", poll_fields(POLL_INPUT))
+
+        await panel.open_poll.callback(staff)
+
+        staff.response.send_message.assert_awaited_once_with(BALLOT_OPEN, ephemeral=True)
+        staff.response.send_modal.assert_not_awaited()
+        self.channels[VOTE_CHANNEL].send.assert_not_awaited()
+
+    async def test_vote_opened_while_modal_is_displayed_cannot_be_replaced(self):
+        panel = SessionPanel(self.cog)
+        staff = self.interaction(staff=True)
+        await panel.open_poll.callback(staff)
+        modal = staff.response.send_modal.await_args.args[0]
+        first = poll_fields({**POLL_INPUT, "hora1": "18:00"})
+        await self.cog.apply_action(self.interaction(staff=True), "votacao", first)
+
+        await modal.callback(staff, POLL_INPUT)
+
+        staff.edit_original_response.assert_awaited_once_with(content=BALLOT_OPEN)
+        self.assertEqual(self.state["sessaoTeste"]["votacao"]["horarios"], first["horarios"])
+        self.channels[VOTE_CHANNEL].send.assert_awaited_once()
 
     async def test_open_vote_survives_restart_and_replaces_the_previous_vote_from_same_member(self):
         staff = self.interaction(staff=True)
@@ -181,6 +207,45 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("em breve", self.messages[VOTE_CHANNEL][23].embeds[0].description)
         self.assertEqual({key: self.state[key] for key in self.initial}, self.initial)
 
+    async def test_session_starts_even_when_vote_channel_publication_is_unavailable(self):
+        staff = self.interaction(staff=True)
+        send_vote_notice = self.channels[VOTE_CHANNEL].send.side_effect
+        self.channels[VOTE_CHANNEL].send.side_effect = discord.HTTPException(Mock(status=503), "Unavailable")
+        with self.assertLogs("GBRP", level="ERROR"):
+            await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+            await self.cog.apply_action(staff, "online")
+
+        notice = self.channels[SSU_CHANNEL].send.await_args.kwargs
+        self.assertEqual(notice["content"], f"🔔 <@&{SSU_PING_ROLE}>")
+        self.assertEqual(notice["allowed_mentions"].to_dict(), {"parse": [], "roles": [SSU_PING_ROLE]})
+        self.assertEqual(self.channels[VOTE_CHANNEL].send.await_count, 2)
+        self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
+        self.assertNotIn("votacao", self.state["sessaoTeste"])
+
+        self.channels[VOTE_CHANNEL].send.side_effect = send_vote_notice
+        await self.cog.apply_action(staff, "online")
+        staff.edit_original_response.assert_awaited_with(content="A sessão já está aberta.")
+        self.channels[SSU_CHANNEL].send.assert_awaited_once()
+
+    async def test_start_removes_an_unacknowledged_ballot_without_republishing_it(self):
+        staff = self.interaction(staff=True)
+        original = self.update
+
+        async def fail_second_write(mutate):
+            if self.store.update.await_count == 2:
+                raise RuntimeError("database offline")
+            return await original(mutate)
+
+        self.store.update = AsyncMock(side_effect=fail_second_write)
+        with self.assertRaisesRegex(RuntimeError, "database offline"):
+            await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
+        self.store.update = original
+
+        await self.cog.apply_action(staff, "online")
+        self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 22])
+        self.assertEqual(self.channels[VOTE_CHANNEL].send.await_count, 2)
+        self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
+
     async def test_restart_applies_new_embed_to_both_existing_status_notices(self):
         await self.cog.apply_action(self.interaction(staff=True), "online")
         for posted in self.state["sessaoTeste"]["publicados"].values():
@@ -196,8 +261,6 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.edits.await_count, 2)
 
     async def test_pending_legacy_closure_ignores_old_dev_ping_flag(self):
-        from python_bot.cogs.session import change_session
-
         change_session(self.state, "offline")
         self.state["sessaoTeste"]["avisos"]["sessao"]["mencionar_dev"] = True
         self.assertTrue(await self.cog.sync())
@@ -230,6 +293,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await restarted.sync())
         self.channels[VOTE_CHANNEL].send.assert_awaited_once()
         self.assertEqual(self.state["sessaoTeste"]["publicados"]["votacao"]["id"], "21")
+        self.assertEqual(self.edits.await_args.kwargs["content"], f"🔔 <@&{SSU_PING_ROLE}>")
+        self.assertEqual(self.edits.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
 
     def test_weather_and_exactly_one_hour_per_field(self):
         for temperature, emoji in (("-2 °C", "❄️"), ("8,5", "🥶"), ("21.5", "🌤️"), ("32", "🔥")):

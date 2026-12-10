@@ -8,7 +8,7 @@ from ..presentation import COMMUNITY, embed_card
 LEGACY_FOOTER = f"{COMMUNITY} • Sessão de teste"
 FOOTER = f"{COMMUNITY} • Sessão"
 BALLOT_EMOJIS = ("1️⃣", "2️⃣", "3️⃣")
-EMBED_VERSION = 3
+EMBED_VERSION = 4
 VOTING_BLUE = 0x2878E0
 OPEN_GREEN = 0x239C63
 CLOSED_RED = 0xD64351
