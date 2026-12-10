@@ -1,8 +1,12 @@
+import os
 import unittest
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from python_bot.cogs.image_reader import ImageReader
+from PIL import Image, ImageDraw, ImageFont
+
+from python_bot.cogs.image_reader import ImageReader, transcribe
 from python_bot.config import DEVELOPER_ID
 
 
@@ -49,3 +53,15 @@ class ImageReaderTests(unittest.IsolatedAsyncioTestCase):
             await ImageReader.read_image.callback(self.cog, self.ctx)
         self.ctx.channel.fetch_message.assert_awaited_once_with(42)
         self.ctx.reply.assert_awaited_once()
+
+    async def test_ocr_works_without_tesseract_on_path(self):
+        image = Image.new("RGB", (1100, 260), "white")
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=44)
+        expected = "O servidor abre hoje.\nWelcome to Gramado!"
+        draw.multiline_text((30, 40), expected, font=font, fill="black", spacing=15)
+        with BytesIO() as output:
+            image.save(output, format="PNG")
+            with patch.dict(os.environ, {"PATH": ""}):
+                result = await transcribe(output.getvalue())
+        self.assertEqual(result.split(), expected.split())
