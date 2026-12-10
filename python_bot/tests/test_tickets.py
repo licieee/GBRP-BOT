@@ -82,6 +82,13 @@ class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(options["category"], self.categories[category_id])
                 self.assertFalse(options["overwrites"][self.guild.default_role].view_channel)
                 self.assertTrue(options["overwrites"][self.interaction.user].view_channel)
+                welcome = self.guild.create_text_channel.return_value.send.await_args.kwargs
+                allowed = welcome["allowed_mentions"].to_dict()
+                expected_roles = [1531410607939649568, 1531410769223221289]
+                self.assertEqual(allowed["roles"], expected_roles)
+                self.assertNotIn("everyone", allowed["parse"])
+                for role_id in expected_roles:
+                    self.assertIn(f"<@&{role_id}>", welcome["content"])
                 self.assertEqual(row["cat"], kind)
                 self.assertEqual(row["state"], "open")
 

@@ -17,10 +17,12 @@ from .discipline import DISCIPLINE_ROLES
 from .economy import Form, in_roles
 from .rg import CharacterError
 from .rg_photo import timestamp
+from .ssu import BRAZAO
 from .whitelist import respond
 
 SUPPORT, RATINGS, ARCHIVE = 1529857773775360251, 1529645518471303259, 1579370630804017212
-SUPPORT_ROLES = {1531410769223221289, 1531410607939649568, 1531410484652408892}
+TICKET_ALERT_ROLES = (1531410607939649568, 1531410769223221289)
+SUPPORT_ROLES = {*TICKET_ALERT_ROLES, 1531410484652408892}
 FOUNDER_ROLE = 1531425079920037988
 TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
 CLOSE_DELAY_MS = 5_000
@@ -120,30 +122,42 @@ def pending_reviews(state, now):
             if not review.get("message") and review.get("retryAt", 0) <= now:
                 yield row, "result"
         else:
-            if not review.get("channelInviteMessage") and review.get("channelRetryAt", 0) <= now:
+            if not review.get("channelInviteV2") and review.get("channelRetryAt", 0) <= now:
                 yield row, "channel"
             if review.get("invite") == "pending" and review.get("retryAt", 0) <= now:
                 yield row, "invite"
 
 
-def review_card(row, *, result=False):
-    card = embed_card(
-        section="Central de atendimento", protocol=protocol(row),
-        title="⭐ Avaliação registrada" if result else "⭐ Como foi seu atendimento?",
-        description=("O solicitante enviou uma avaliação para este atendimento." if result else
-                     "Seu ticket foi encerrado. Escolha de **1 a 5 estrelas** e conte o motivo da sua nota. "
-                     f"Somente quem abriu o ticket pode responder. A avaliação será publicada em <#{RATINGS}>."),
-        colour=ACCENTS["success"] if result else ACCENTS["warning"],
-    )
-    card.add_field(name="🛡️ Atendente avaliado", value=f"<@{row['reviewHandler']}>")
+def review_layout(row, *, result=False):
+    view = discord.ui.LayoutView(timeout=None)
+    info = f"**Solicitante:** <@{row['owner']}>\n**Atendido por:** <@{row['reviewHandler']}>"
+    footer = f"-# {COMMUNITY} • Central de Suporte • {protocol(row)}"
     if result:
         review = row["review"]
         stars = review["stars"]
-        card.add_field(name="Nota", value=f"{'⭐' * stars} **{stars}/5**")
-        card.add_field(name="📋 Motivo do feedback", value=review["reason"], inline=False)
+        info += f"\n**Avaliação:** {'⭐' * stars} `{stars}/5`"
+        footer = f"-# {display_time(review['submittedAt'])} • {COMMUNITY} • {protocol(row)}"
+    card = discord.ui.Container(
+        discord.ui.TextDisplay(f"# {BRAZAO} FICHA DE AVALIAÇÃO\n{info}"),
+        discord.ui.Separator(),
+        accent_colour=0x2AA66E,
+    )
+    if result:
+        reason = discord.utils.escape_markdown(review["reason"])
+        card.add_item(discord.ui.TextDisplay(f"**Comentário do solicitante**\n>>> {reason}"))
     else:
-        card.add_field(name="Escala", value="1 estrela para ruim · 5 estrelas para excelente")
-    return card.set_footer(text=f"{COMMUNITY} • Avaliação {protocol(row)}")
+        card.add_item(discord.ui.TextDisplay(
+            "Como foi sua experiência? Selecione uma nota e justifique sua avaliação. Não inclua informações privadas."
+        ))
+        card.add_item(discord.ui.ActionRow(TicketReviewSelect(row["id"])))
+    card.add_item(discord.ui.TextDisplay(footer))
+    view.add_item(card)
+    return view, footer
+
+
+async def edit_review_layout(message, view):
+    clear_legacy = {} if message.flags.components_v2 else {"content": None, "embed": None, "attachments": []}
+    await message.edit(view=view, allowed_mentions=discord.AllowedMentions.none(), **clear_legacy)
 
 
 def channel_name(kind, user_name, fallback):
@@ -279,13 +293,39 @@ class TicketReviewButton(
         return cls(match["ticket"], int(match["stars"]))
 
     async def callback(self, interaction):
-        cog = interaction.client.get_cog("Tickets")
-        if not cog:
-            return await respond(interaction, "Central de tickets indisponível.")
-        try:
-            await cog.review_form(interaction, self.ticket_id, self.stars)
-        except CharacterError as error:
-            await respond(interaction, str(error))
+        await open_ticket_review(interaction, self.ticket_id, self.stars)
+
+
+class TicketReviewSelect(
+    discord.ui.DynamicItem[discord.ui.Select],
+    template=r"t42:review:(?P<ticket>[0-9]+)",
+):
+    def __init__(self, ticket_id, item=None):
+        self.ticket_id = ticket_id
+        super().__init__(item if item is not None else discord.ui.Select(
+            custom_id=f"t42:review:{ticket_id}", placeholder="Selecione sua avaliação",
+            options=[discord.SelectOption(label=f"{stars} {'estrela' if stars == 1 else 'estrelas'}",
+                                          emoji="⭐", value=str(stars)) for stars in range(1, 6)],
+        ))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["ticket"], item)
+
+    async def callback(self, interaction):
+        if len(self.item.values) != 1 or self.item.values[0] not in {"1", "2", "3", "4", "5"}:
+            return await respond(interaction, "Selecione uma nota de 1 a 5 estrelas.")
+        await open_ticket_review(interaction, self.ticket_id, int(self.item.values[0]))
+
+
+async def open_ticket_review(interaction, ticket_id, stars):
+    cog = interaction.client.get_cog("Tickets")
+    if not cog:
+        return await respond(interaction, "Central de tickets indisponível.")
+    try:
+        await cog.review_form(interaction, ticket_id, stars)
+    except CharacterError as error:
+        await respond(interaction, str(error))
 
 
 class Tickets(commands.Cog):
@@ -300,7 +340,7 @@ class Tickets(commands.Cog):
 
     async def cog_load(self):
         self.bot.add_view(self.panel_view)
-        self.bot.add_dynamic_items(TicketButton, TicketReviewButton)
+        self.bot.add_dynamic_items(TicketButton, TicketReviewButton, TicketReviewSelect)
         self.closing_worker = asyncio.create_task(self.run_closures(), name="gbrp-ticket-closures")
         self.review_worker = asyncio.create_task(self.run_reviews(), name="gbrp-ticket-reviews")
 
@@ -310,7 +350,7 @@ class Tickets(commands.Cog):
         if self.review_worker is not None:
             self.review_worker.cancel()
         self.panel_view.stop()
-        self.bot.remove_dynamic_items(TicketButton, TicketReviewButton)
+        self.bot.remove_dynamic_items(TicketButton, TicketReviewButton, TicketReviewSelect)
 
     def controls(self, row):
         view = LoggedView(timeout=None)
@@ -408,10 +448,14 @@ class Tickets(commands.Cog):
                 )
                 await self.store.update(lambda state: get_ticket(state, row["id"]).update(channel=str(channel.id)))
                 row = {**row, "channel": str(channel.id), "state": "open"}
+                staff_mentions = " • ".join(f"<@&{role}>" for role in TICKET_ALERT_ROLES)
                 message = await channel.send(
-                    content=f"🔔 <@{owner}>", embed=ticket_card(row, interaction.user.display_avatar.url),
+                    content=f"🔔 <@{owner}> • {staff_mentions}", embed=ticket_card(row, interaction.user.display_avatar.url),
                     view=self.controls(row),
-                    allowed_mentions=discord.AllowedMentions(users=[interaction.user], roles=False, everyone=False),
+                    allowed_mentions=discord.AllowedMentions(
+                        users=[interaction.user], roles=[discord.Object(id=role) for role in TICKET_ALERT_ROLES],
+                        everyone=False, replied_user=False,
+                    ),
                 )
                 row["panel"] = str(message.id)
                 await self.store.update(lambda state: tickets(state)["items"].update({str(row["id"]): row}))
@@ -608,36 +652,15 @@ class Tickets(commands.Cog):
                 user_id = int(row["owner"])
                 owner = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
                 channel = owner.dm_channel or await owner.create_dm()
-            card = review_card(row, result=result)
-            if kind == "channel":
-                card.set_footer(text=f"{COMMUNITY} • Convite de avaliação {protocol(row)}")
-            if result and (invite_id := row["review"].get("channelInviteMessage")):
-                message = channel.get_partial_message(int(invite_id))
-                try:
-                    await message.edit(embed=card, view=None, allowed_mentions=discord.AllowedMentions.none())
-                except discord.NotFound:
-                    pass
-                else:
-                    await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(message=invite_id))
-                    return
-            start = row["review"]["submittedAt"] if result else row["closedAt"]
-            after = datetime.fromtimestamp((start - 5000) / 1000, timezone.utc)
-            # Reuse a notification sent before an interrupted database write.
-            async for message in channel.history(limit=50, after=after):
-                if message.author.id == self.bot.user.id and any(
-                    embed.footer.text == card.footer.text for embed in message.embeds
-                ):
-                    break
-            else:
-                view = None
-                if not result:
-                    view = LoggedView(timeout=None)
-                    for stars in range(1, 6):
-                        view.add_item(TicketReviewButton(row["id"], stars))
-                message = await channel.send(
-                    embed=card, view=view, allowed_mentions=discord.AllowedMentions.none(),
-                    nonce=f"rt:{kind}:{row['id']}",
-                )
+            view, footer = review_layout(row, result=result)
+            message = None
+            if kind != "invite" and (invite_id := row["review"].get("channelInviteMessage")):
+                with suppress(discord.NotFound):
+                    existing = await channel.fetch_message(int(invite_id))
+                    await edit_review_layout(existing, view)
+                    message = existing
+            if message is None:
+                message = await self.find_or_send_review(channel, row, kind, view, footer)
         except (discord.Forbidden, discord.NotFound):
             if kind != "invite":
                 raise
@@ -648,10 +671,33 @@ class Tickets(commands.Cog):
             return
         fields = {
             "result": {"message": str(message.id)},
-            "channel": {"channelInviteMessage": str(message.id)},
+            "channel": {"channelInviteMessage": str(message.id), "channelInviteV2": True},
             "invite": {"invite": "sent", "inviteMessage": str(message.id)},
         }[kind]
         await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(fields))
+
+    async def find_or_send_review(self, channel, row, kind, view, footer):
+        start = row["review"]["submittedAt"] if kind == "result" else row["closedAt"]
+        after = datetime.fromtimestamp((start - 5000) / 1000, timezone.utc)
+        previous_label = "Convite de avaliação" if kind == "channel" else "Avaliação"
+        previous_footer = f"{COMMUNITY} • {previous_label} {protocol(row)}"
+        # Reuse a notification sent before an interrupted database write.
+        async for message in channel.history(limit=50, after=after):
+            if message.author.id != self.bot.user.id:
+                continue
+            if any(
+                isinstance(item, discord.components.TextDisplay) and item.content == footer
+                for top in message.components if isinstance(top, discord.components.Container)
+                for item in top.children
+            ):
+                return message
+            if any(embed.footer.text == previous_footer for embed in message.embeds):
+                await edit_review_layout(message, view)
+                return message
+        return await channel.send(
+            view=view, allowed_mentions=discord.AllowedMentions.none(),
+            nonce=f"rv2:{kind}:{row['id']}",
+        )
 
     async def process_reviews(self):
         entries = pending_reviews(await self.store.read(), timestamp())
