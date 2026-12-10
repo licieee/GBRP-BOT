@@ -2,6 +2,7 @@ import asyncio
 import io
 import re
 import unicodedata
+from collections import defaultdict
 from contextlib import suppress
 from datetime import datetime, timezone
 from itertools import islice
@@ -227,6 +228,13 @@ def ticket_card(row, avatar=None):
     return card
 
 
+def transcript_component_text(components):
+    for component in components:
+        if isinstance(component, discord.components.TextDisplay):
+            yield component.content
+        yield from transcript_component_text(getattr(component, "children", ()))
+
+
 class PublicPanel(LoggedView):
     def __init__(self, cog):
         super().__init__(timeout=None)
@@ -240,12 +248,40 @@ class PublicPanel(LoggedView):
         if interaction.guild_id != GUILD_ID or interaction.channel_id != SUPPORT:
             return await respond(interaction, "Use o painel oficial de suporte.")
         category = self.control.values[0]
+        view = TicketOpeningConfirmation(self.cog, interaction.user.id, category)
+        card = embed_card(section="Central de atendimento", title=f"Central de atendimento • {CATEGORIES[category]}",
+                          colour=TICKET_COLOURS[category], description="Gramado Brasil Roleplay • Central de Suporte")
+        card.add_field(name="📑 Informações necessárias", value=CATEGORY_GUIDE[category], inline=False)
+        card.add_field(name="Deseja prosseguir com seu atendimento?",
+                       value="Seu ticket será privado e analisado pela equipe responsável.", inline=False)
+        await send_panel(interaction, card, view)
+
+
+class TicketOpeningConfirmation(LoggedView):
+    def __init__(self, cog, owner, category):
+        super().__init__(timeout=300)
+        self.cog, self.owner, self.category = cog, owner, category
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.owner and interaction.guild_id == GUILD_ID and interaction.channel_id == SUPPORT:
+            return True
+        await respond(interaction, "Abra seu próprio atendimento no painel oficial.")
+        return False
+
+    @discord.ui.button(label="Abrir ticket", emoji="🎫", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction, _):
         async def create(i, fields):
-            row = await self.cog.open_ticket(i, category, fields["motivo"])
+            row = await self.cog.open_ticket(i, self.category, fields["motivo"])
             await respond(i, f"Atendimento `{protocol(row)}` aberto em <#{row['channel']}>.")
         await interaction.response.send_modal(Form("Descreva o atendimento", (
             ("motivo", "Assunto do atendimento", 800, 8),
         ), create))
+
+    @discord.ui.button(label="Cancelar", emoji="↩️")
+    async def cancel(self, interaction, _):
+        card = embed_card(section="Central de atendimento", title="Abertura cancelada",
+                          description="Você pode iniciar um atendimento pelo painel de suporte.")
+        await send_panel(interaction, card, edit=True)
 
 
 class TicketButton(
@@ -527,8 +563,13 @@ class Tickets(commands.Cog):
         async for message in channel.history(
             limit=None, oldest_first=True, before=discord.Object(id=discord.utils.time_snowflake(deadline, high=True)),
         ):
-            details = " ".join(a.url for a in message.attachments)
-            line = f"{message.created_at.isoformat()} | {message.author.id} | {message.clean_content} {details}\n".encode()
+            body = [message.clean_content, *transcript_component_text(getattr(message, "components", ()))]
+            for card in getattr(message, "embeds", ()):
+                body.extend(value for value in (card.title, card.description) if value)
+                body.extend(f"{field.name} • {field.value}" for field in card.fields)
+            body.extend(attachment.url for attachment in message.attachments)
+            details = "\n".join(piece for piece in body if piece)
+            line = f"{message.created_at.isoformat()} | {message.author.id} | {details}\n".encode()
             if len(batch) + len(line) > 4_000_000:
                 await send_part(part, batch)
                 part += 1
@@ -836,13 +877,52 @@ class Tickets(commands.Cog):
         view = TicketDashboard(self, interaction.user.id, card, active)
         await send_panel(interaction, view.card(), view)
 
+    async def staff_ranking(self, interaction, page=0, *, edit=False):
+        from .bank_ui import paginate
+
+        if not can_manage_panel(interaction):
+            return await respond(interaction, "O ranking é exclusivo dos fundadores e do DEV.")
+        ratings = defaultdict(list)
+        for row in tickets(await self.store.read())["items"].values():
+            stars = (row.get("review") or {}).get("stars")
+            if row.get("reviewHandler") and type(stars) is int and 1 <= stars <= 5:
+                ratings[row["reviewHandler"]].append(stars)
+        scores = [(staff, sum(notes) / len(notes), len(notes)) for staff, notes in ratings.items()]
+        scores.sort(key=lambda item: (-item[1], -item[2], str(item[0])))
+        rows, page, last = paginate(scores, page)
+        lines = [f"**{index}.** <@{staff}> • ⭐ {mean:.2f} • {count} avaliação(ões)"
+                 for index, (staff, mean, count) in enumerate(rows, page * 10 + 1)]
+        card = embed_card(section="Central de atendimento", title="🏆 Ranking de atendimento", colour=0x35A66F,
+                          description=f"Página {page + 1}/{last + 1} • Classificação pela média das avaliações.")
+        card.add_field(name="Avaliações por atendente", value="\n".join(lines) or "Ainda não há avaliações.", inline=False)
+        view = LoggedView(timeout=300)
+
+        async def check(i):
+            if i.user.id == interaction.user.id and can_manage_panel(i):
+                return True
+            await respond(i, "O ranking é exclusivo dos fundadores e do DEV.")
+            return False
+
+        view.interaction_check = check
+        for label, new_page in (("Anterior", page - 1), ("Próxima", page + 1)):
+            if 0 <= new_page <= last:
+                button = discord.ui.Button(label=label)
+                button.callback = lambda i, target=new_page: self.staff_ranking(i, target, edit=True)
+                view.add_item(button)
+        await send_panel(interaction, card, view, edit=edit)
+
     async def publish_panel(self, interaction):
         if not can_manage_panel(interaction):
             return await respond(interaction, "O painel é exclusivo dos fundadores e do DEV.")
         await interaction.response.defer(ephemeral=True)
         channel = await self.channel(SUPPORT)
-        card = embed_card(section="Central de atendimento", title="🎫 Central de suporte",
-                          description="Selecione a categoria abaixo. O atendimento é privado e cada pessoa pode abrir um ticket por categoria.")
+        card = embed_card(section="Central de atendimento", title="Gramado Brasil Roleplay", colour=0x35A66F,
+                          description="## 🎫 Central de Suporte\nNossa equipe está à disposição para analisar solicitações e resolver problemas.")
+        card.add_field(name="📂 Categorias de atendimento", value="\n".join(
+            f"> **{label}** — {CATEGORY_GUIDE[kind]}" for kind, label in CATEGORIES.items()
+        ), inline=False)
+        card.add_field(name="🔒 Atendimento privado", value="Escolha a categoria correspondente. Cada pessoa pode manter um ticket aberto por categoria.", inline=False)
+        card.set_footer(text="Gramado Brasil Roleplay • Central de Suporte")
         async with self.lock:
             message_id = tickets(await self.store.read()).get("panel")
             message = None
@@ -924,3 +1004,7 @@ class TicketDashboard(LoggedView):
     @discord.ui.button(label="Publicar painel de suporte", row=1)
     async def publish(self, interaction, _):
         await self.cog.publish_panel(interaction)
+
+    @discord.ui.button(label="Ranking de atendimento", emoji="🏆", row=1)
+    async def ranking(self, interaction, _):
+        await self.cog.staff_ranking(interaction)

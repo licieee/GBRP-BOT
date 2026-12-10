@@ -10,16 +10,21 @@ import discord
 from .runtime_logging import interaction_failure
 
 NO_MENTIONS = discord.AllowedMentions.none()
-PANEL_HEADER = re.compile(r"^\x60\x60\x60ansi\n([^\n]+)\n[^\n]+\n\x60\x60\x60(?:\n\n)?")
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
+PANEL_HEADER = re.compile(r"^\x60\x60\x60ansi\n[^\n]+\n[^\n]+\n\x60\x60\x60(?:\n\n)?")
+MONEY = re.compile(r"(\*\*)?([+−-]?R\$[ \u00a0\u202f]+\d+(?:\.\d{3})*,\d{2})(\*\*)?")
+MARKDOWN_LITERAL = re.compile(r"(`+[^`]*`+|https?://[^\s>]+|\]\([^\n)]*\))")
+RULE = re.compile(r"^━{8,}[ \t]*$", re.MULTILINE)
 
 
-def panel_intro(text):
-    header = PANEL_HEADER.match(text)
-    if header is None:
-        return "", text
-    label = ANSI.sub("", header[1]).replace("[", "").replace("]", "")
-    return f"-# ◆ {label}", text[header.end():]
+def visual_money(text):
+    def format_value(match):
+        opening, amount, closing = match.groups()
+        if opening and closing:
+            return f"`{amount}`"
+        return f"{opening or ''}`{amount}`{closing or ''}"
+
+    return "".join(part if index % 2 else MONEY.sub(format_value, part)
+                   for index, part in enumerate(MARKDOWN_LITERAL.split(text)))
 
 
 class PanelLayout(discord.ui.LayoutView):
@@ -55,12 +60,12 @@ def control_copy(original):
     return item
 
 
-def panel_layout(card, controls=None, *, files=(), notice=None):
+def panel_layout(card, controls=None, *, files=(), notice=None, compact=False):
     view = PanelLayout(controls)
     container = discord.ui.Container(accent_colour=card.colour)
-    view.add_item(container)
     if notice:
-        container.add_item(discord.ui.TextDisplay(notice))
+        view.add_item(discord.ui.TextDisplay(notice))
+    view.add_item(container)
     title = f"# {card.title}" if card.title else card.author.name
     if title:
         heading = discord.ui.TextDisplay(title)
@@ -68,35 +73,38 @@ def panel_layout(card, controls=None, *, files=(), notice=None):
             container.add_item(discord.ui.Section(heading, accessory=discord.ui.Thumbnail(card.thumbnail.url)))
         else:
             container.add_item(heading)
-    label, text = panel_intro(card.description or "")
-    if label:
-        container.add_item(discord.ui.TextDisplay(label))
+    text = PANEL_HEADER.sub("", card.description or "", count=1)
+    text = RULE.sub("", text).strip()
+    content = []
     if text:
-        container.add_item(discord.ui.TextDisplay(text))
+        content.append(text)
     if card.fields:
-        container.add_item(discord.ui.Separator())
-        for inline, fields in groupby(card.fields, key=lambda field: field.inline and "\n" not in field.value):
-            separator = " · " if inline else "\n"
-            blocks = [f"**{field.name}**{separator}{field.value}" for field in fields]
-            container.add_item(discord.ui.TextDisplay(("\n" if inline else "\n\n").join(blocks)))
+        for inline, fields in groupby(card.fields, key=lambda field: field.inline):
+            if inline:
+                content.append("\n".join(f"**{field.name}** • {field.value}" for field in fields))
+            else:
+                content.extend(f"## {field.name}\n{field.value}" for field in fields)
+    if compact:
+        content = ["\n\n".join(content)] if content else []
+    for block in content:
+        if container.children and (block.startswith("## ") or block != text):
+            container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay(visual_money(block)))
     if card.image.url:
         container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(card.image.url)))
     for file in files:
         attachment = f"attachment://{file.filename}"
         if attachment not in {card.image.url, card.thumbnail.url}:
             container.add_item(discord.ui.File(attachment))
-    footer = [card.footer.text, f"<t:{int(card.timestamp.timestamp())}:f>" if card.timestamp else None]
-    if any(footer):
-        container.add_item(discord.ui.TextDisplay("-# " + " • ".join(part for part in footer if part)))
     if controls is not None and controls.children:
-        actions = discord.ui.Container(
-            discord.ui.TextDisplay("### Controles do painel"),
-            accent_colour=card.colour,
-        )
-        view.add_item(actions)
+        container.add_item(discord.ui.Separator())
         ordered = sorted(controls.children, key=lambda item: item._rendered_row or 0)
         for _, row in groupby(ordered, key=lambda item: item._rendered_row or 0):
-            actions.add_item(discord.ui.ActionRow(*(control_copy(item) for item in row)))
+            container.add_item(discord.ui.ActionRow(*(control_copy(item) for item in row)))
+    footer = [card.footer.text, f"<t:{int(card.timestamp.timestamp())}:f>" if card.timestamp else None]
+    if any(footer):
+        container.add_item(discord.ui.Separator())
+        container.add_item(discord.ui.TextDisplay("-# " + " • ".join(part for part in footer if part)))
     return view
 
 
@@ -108,7 +116,10 @@ def legacy_panel_fields(message):
 
 def panel_payload(card, controls=None, *, files=(), notice=None):
     files = list(files)
-    view = panel_layout(card, controls, files=files, notice=notice)
+    try:
+        view = panel_layout(card, controls, files=files, notice=notice)
+    except ValueError:
+        view = panel_layout(card, controls, files=files, notice=notice, compact=True)
     if view.content_length() > 3900:
         text = "\n\n".join([card.title or "", card.description or "",
                                *(f"{field.name}\n{field.value}" for field in card.fields)])

@@ -209,6 +209,30 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.hub.public_card().is_persistent())
         self.assertTrue(self.hub.public_view().is_persistent())
 
+    async def test_ranking_paginates_and_keeps_the_viewers_position(self):
+        accounts = self.store.state["economia"]["contas"]
+        for index in range(12):
+            accounts[str(345678901234567890 + index)] = {
+                **accounts[A], "nome": f"Classificado {index:02}", "saldo": 100_000_000 + index,
+            }
+        first = self.interaction()
+        await self.hub.ranking(first, A, self.number)
+        first_view = self.view(first)
+        self.validate(first_view)
+        next_page = next(item for item in first_view.walk_children()
+                         if isinstance(item, discord.ui.Button) and item.label == "Próxima")
+        second = self.interaction()
+        await next_page.callback(second)
+        second_view = self.view(second)
+        self.validate(second_view)
+        body = "\n".join(item.content for item in second_view.walk_children()
+                         if isinstance(item, discord.ui.TextDisplay))
+        self.assertIn("Página 2/2", body)
+        self.assertIn("Classificado 00", body)
+        self.assertIn(f"<@{OWNER}>", body)
+        self.assertIn("**Sua posição:** #", body)
+        self.assertNotIn("Classificado 11", body)
+
     async def test_confirmation_is_atomic_with_two_concurrent_clicks(self):
         prepare = self.interaction()
         calls = []

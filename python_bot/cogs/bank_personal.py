@@ -68,34 +68,38 @@ class PersonalBank:
         status = "🔴 Bloqueada judicialmente" if locked(a) else "🟢 Ativa"
         blocked = max(0, a["saldo"] - a.get("reservado", 0)) if locked(a) else a.get("bloqueado", 0)
         pending = sum(r.get("valor_centavos") or 0 for r in fines)
-        card = self.card(i, "Banrisul RP", "🏦 Conta digital", (
-            f"-# Personagem {owner_and_slot(key)[1]} • Painel privado\n"
+        card = self.card(i, "Banrisul RP", "🏦 BANRISUL RP", (
+            f"-# Conta digital • Gramado Brasil Roleplay • Personagem {owner_and_slot(key)[1]}\n"
             f"**{text_value(a['nome'])}** • {mention_character(key)}\n"
             f"RG `{a['rg']}` • Agência `{a.get('agencia', '0001')}` • Conta `{number}`\n"
-            f"**Chave PIX** `{a['pix']}`\n\n"
+            f"**Chave PIX RP** `{a['pix']}`\n\n"
             f"## 💳 Saldo disponível\n`{funds(available(a))}`\n"
             f"Bloqueado `{funds(blocked)}` • Reservado `{funds(a.get('reservado', 0))}`\n"
             f"-# {status}\n\n"
-            f"## 📈 Bolsa de Gramado\nAções `{funds(pos['stocks'])}` • Não realizado `{funds(pos['unrealized'])}`\n"
+            f"## 📈 Investimentos BVG\nAções `{funds(pos['stocks'])}` • Não realizado `{funds(pos['unrealized'])}`\n"
             f"Resultado total `{funds(pos['result'])}`{' • histórico parcial' if pos['partial'] else ''}\n\n"
             f"## 🪙 Outros investimentos\nAplicações `{funds(pos['savings'])}` • Criptomoedas `{funds(pos['crypto'])}`\n\n"
             f"## 🚨 Multas pendentes\n{len(fines)} registro(s) • `{funds(pending)}`"
-        ), colour=0xB43138 if locked(a) else None, protocol=number)
+        ), colour=0xB43138 if locked(a) else 0x0759A1,
+            footer="Banrisul RP • Conta GBRP • Painel privado • Gramado Brasil Roleplay")
 
-        async def home(j, page=0):
-            await self.personal(j, key, number)
-
-        for label, emoji, action, disable in (
-            ("Transferir PIX", "💸", lambda j: self.pix_targets(j, key, number), locked(a)),
-            ("Meu extrato", "📜", lambda j: self.personal_history(j, key, number), False),
-            ("Investimentos", "📈", lambda j: self.investments(j, key, number), False),
-            ("Central de multas", "🚨", lambda j: self.fines(j, key, number), False),
-            ("Salários", "💵", lambda j: self.salary(j, key, number), False),
-            ("Ranking financeiro", "🏆", lambda j: self.ranking(j, key, number), False),
-            ("Trocar personagem", "🪪", lambda j: self.characters(j, edit=True), False),
-        ):
-            card.button(label, action, emoji=emoji, disabled=disable)
-        navigation(card, home)
+        if not locked(a):
+            card.button("Transferir PIX", lambda j: self.pix_targets(j, key, number), emoji="💸", style=PRIMARY)
+        card.button("Consultar extrato" if locked(a) else "Meu extrato",
+                    lambda j: self.personal_history(j, key, number), emoji="📜")
+        if locked(a):
+            card.button("Ver multas", lambda j: self.fines(j, key, number), emoji="🚨")
+            card.new_row()
+        card.button("Atualizar", lambda j: self.personal(j, key, number), emoji="🔄")
+        if not locked(a):
+            card.new_row()
+        card.button("Investimentos", lambda j: self.investments(j, key, number), emoji="📈")
+        if not locked(a):
+            card.button("Central de multas", lambda j: self.fines(j, key, number), emoji="🚨")
+        card.button("Salários", lambda j: self.salary(j, key, number), emoji="💵")
+        card.new_row()
+        card.button("Ranking financeiro", lambda j: self.ranking(j, key, number), emoji="🏆")
+        card.button("Trocar personagem", lambda j: self.characters(j, edit=True), emoji="🔄")
         await present(i, card, edit=True)
 
     async def personal_history(self, i, key, number, investments=False):
@@ -105,7 +109,8 @@ class PersonalBank:
         if investments:
             rows = [r for r in rows if r["tipo"].startswith(("aplicacao", "cripto", "salario")) or
                     r["tipo"] in {"compra_bvg", "venda_bvg", "dividendo"}]
-        card = self.card(i, "Banrisul RP", "📜 Extrato pessoal", f"{len(rows)} lançamentos • Datas no horário de Brasília",
+        card = self.card(i, "Banrisul RP", "📜 Histórico de investimentos e salários" if investments else "📜 Extrato pessoal",
+                         f"{len(rows)} lançamentos • Datas no horário de Brasília",
                          protocol=number)
         back = self.investments if investments else self.personal
         card.button("Voltar", lambda j: back(j, key, number), emoji="↩️")
@@ -134,7 +139,7 @@ class PersonalBank:
         navigation(card, lambda j, p: self.fines(j, key, number, p), lambda j: self.personal(j, key, number), page, last)
         await present(i, card, edit=True)
 
-    async def ranking(self, i, key, number, wealth=False):
+    async def ranking(self, i, key, number, wealth=False, page=0):
         _, e, _ = await self.personal_state(i, key, number)
         scores = []
         histories = {}
@@ -152,14 +157,23 @@ class PersonalBank:
                 value = a["saldo"] + p["stocks"] + p["savings"] + p["crypto"]
             scores.append((value, k, a))
         scores.sort(key=lambda row: (-row[0], row[1]))
-        lines = [f"**{n:02}. {text_value(a['nome'])}** • {mention_character(k)} • `{funds(value)}`"
-                 for n, (value, k, a) in enumerate(scores[:10], 1)]
-        own = next((f"Sua posição: **#{n}** • `{funds(v)}`" for n, (v, k, _) in enumerate(scores, 1) if k == key), "")
-        card = self.card(i, "Banrisul RP", f"🏆 Ranking de {'patrimônio' if wealth else 'saldo disponível'}",
-                         "\n".join([*lines, "", own]))
+        rows, page, last = paginate(scores, page, 10)
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        lines = [
+            f"{medals.get(n, f'{n:02}.')} **{text_value(a['nome'])}** • {mention_character(k)} • `{funds(value)}`"
+            for n, (value, k, a) in enumerate(rows, page * 10 + 1)
+        ]
+        own = next((f"**Sua posição:** #{n} • `{funds(value)}`"
+                    for n, (value, k, _) in enumerate(scores, 1) if k == key), "Sua conta está fora da classificação.")
+        criterion = "Patrimônio" if wealth else "Saldo disponível"
+        card = self.card(i, "Banrisul RP", "🏆 Ranking financeiro",
+                         f"-# Banrisul RP • {criterion} • Página {page + 1}/{last + 1}\n\n"
+                         + "\n".join(lines or ["Nenhuma conta para classificar."]) + f"\n\n{own}")
         card.button("Ranking de saldo", lambda j: self.ranking(j, key, number), disabled=not wealth)
         card.button("Ranking de patrimônio", lambda j: self.ranking(j, key, number, True), disabled=wealth)
-        navigation(card, lambda j, _: self.ranking(j, key, number, wealth), lambda j: self.personal(j, key, number))
+        card.new_row()
+        navigation(card, lambda j, p: self.ranking(j, key, number, wealth, p),
+                   lambda j: self.personal(j, key, number), page, last)
         await present(i, card, edit=True)
 
     async def salary(self, i, key, number):
@@ -180,18 +194,25 @@ class PersonalBank:
     async def investments(self, i, key, number):
         _, e, a = await self.personal_state(i, key, number)
         p = portfolio(e, key, timestamp())
-        card = self.card(i, "Banrisul RP", "📊 Central de investimentos", (
-            f"Disponível `{funds(available(a))}` • Total investido `{funds(p['stocks']+p['savings']+p['crypto'])}`\n\n"
-            f"**Aplicações** `{funds(p['savings'])}`\n"
-            f"**BVG** `{funds(p['stocks'])}` • Resultado `{funds(p['result'])}`{' (parcial)' if p['partial'] else ''}\n"
-            f"**Criptomoedas** `{funds(p['crypto'])}` • Resultado não realizado "
-            f"`{funds(sum(x['value']-x['cost'] for x in p['coins'].values()))}`"
-        ))
-        card.button("Aplicações", lambda j: self.fixed(j, key, number), emoji="🏦", style=PRIMARY)
-        card.button("Bolsa de Valores", lambda j: self.stock(j, key, number), emoji="📈", style=PRIMARY)
-        card.button("Criptomoedas", lambda j: self.crypto(j, key, number), emoji="🪙", style=PRIMARY)
+        card = self.card(i, "Banrisul RP", "📊 Central de Investimentos", (
+            "-# Conta digital • Gramado Brasil Roleplay\n\n"
+            f"## 💼 Meu patrimônio\n**Saldo disponível** `{funds(available(a))}`\n"
+            f"**Patrimônio total investido** `{funds(p['stocks'] + p['savings'] + p['crypto'])}`"
+            + ("\n⛔ Conta bloqueada: somente consulta." if locked(a) else "") +
+            f"\n\n## 🏦 Aplicações bancárias\n**Patrimônio:** `{funds(p['savings'])}`\n"
+            "-# Poupança, CDB, LCI, LCA e Tesouro Municipal.\n\n"
+            f"## 📈 Bolsa de Valores de Gramado\n**Patrimônio em ações:** `{funds(p['stocks'])}`\n"
+            f"**Resultado:** `{funds(p['result'])}`{' • histórico parcial' if p['partial'] else ''}\n\n"
+            f"## 🪙 Criptomoedas\n**Patrimônio digital:** `{funds(p['crypto'])}`\n"
+            f"**Resultado não realizado:** `{funds(sum(x['value'] - x['cost'] for x in p['coins'].values()))}`"
+        ), colour=0x0759A1, footer="Banrisul RP • Central de Investimentos • Painel privado")
+        card.button("Aplicações bancárias", lambda j: self.fixed(j, key, number), style=PRIMARY)
+        card.button("Bolsa de Valores", lambda j: self.stock(j, key, number), style=PRIMARY)
+        card.button("Criptomoedas", lambda j: self.crypto(j, key, number), style=PRIMARY)
+        card.new_row()
         card.button("Histórico", lambda j: self.personal_history(j, key, number, True), emoji="📜")
-        navigation(card, lambda j, _: self.investments(j, key, number), lambda j: self.personal(j, key, number))
+        card.button("Atualizar", lambda j: self.investments(j, key, number))
+        card.button("Voltar ao banco", lambda j: self.personal(j, key, number))
         await present(i, card, edit=True)
 
     async def fixed(self, i, key, number, page=0):
@@ -323,12 +344,13 @@ class PersonalBank:
             elif c.get("suspenso"):
                 row += " • Suspensa"
             lines.append(row)
-        title = {"wallet": "💼 Carteira digital", "compra": "Comprar cripto", "venda": "Vender cripto",
-                 "transferencia": "Transferir cripto", "chart": "📉 Evolução de preços"}.get(mode, "🪙 Criptomoedas RP")
+        title = {"wallet": "💼 Minha carteira digital", "compra": "Comprar cripto", "venda": "Vender cripto",
+                 "transferencia": "Transferir cripto", "chart": "📉 Evolução de preços"}.get(mode, "🪙 Mercado de Criptomoedas")
         card = self.card(i, "Banrisul RP", title, (
+            ("-# Mercado digital • Gramado Brasil Roleplay\n\n" if mode == "market" else "") +
             ("\n".join(lines) or "Nenhuma moeda nesta página.") +
             f"\n\n-# Carteira CRIPTO-{number} • Taxa {z['fee']/100:.2f}% • Página {page+1}/{last+1}"
-        ))
+        ), colour=0xD49B27, footer="Banrisul RP • Mercado digital • Painel privado")
         back = lambda j: self.crypto(j, key, number)
         if mode == "market":
             for label, screen, icon in (("Carteira", "wallet", "💼"), ("Comprar", "compra", "🛒"),

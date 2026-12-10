@@ -8,7 +8,7 @@ import discord
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.session import STAFF_ONLY, Session, poll_fields, weather
 from python_bot.cogs.session_cards import CLOSED_RED, EMBED_VERSION, OPEN_GREEN, VOTING_BLUE
-from python_bot.config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, STAFF_ROLES, VOTE_CHANNEL
+from python_bot.config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
 
 POLL_INPUT = {"hora1": "19", "hora2": "20h30", "hora3": "21:30", "temperatura": "8,5"}
 
@@ -99,8 +99,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         staff = self.interaction(staff=True)
         await self.cog.apply_action(staff, "votacao", poll_fields(POLL_INPUT))
         call = self.channels[VOTE_CHANNEL].send.await_args.kwargs
-        self.assertEqual(call["content"], f"🔔 <@{DEVELOPER_ID}>")
-        self.assertEqual(call["allowed_mentions"].to_dict(), {"parse": [], "users": [DEVELOPER_ID]})
+        self.assertEqual(call["content"], f"🔔 <@&{SSU_PING_ROLE}>")
+        self.assertEqual(call["allowed_mentions"].to_dict(), {"parse": [], "roles": [SSU_PING_ROLE]})
         self.assertEqual([item.label for item in call["view"].children], ["19:00", "20:30", "21:30"])
         self.assertTrue(all("**0%** · 0 votos" in item.value for item in call["embed"].fields))
         self.assertEqual(call["embed"].colour.value, VOTING_BLUE)
@@ -165,7 +165,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, OPEN_GREEN)
         self.assertEqual(staff.edit_original_response.await_args.kwargs["view"].children[0].accent_colour.value, OPEN_GREEN)
         self.assertIsNone(self.channels[VOTE_CHANNEL].send.await_args.kwargs["content"])
-        self.assertEqual(self.channels[SSU_CHANNEL].send.await_args.kwargs["content"], f"🔔 <@{DEVELOPER_ID}>")
+        self.assertEqual(self.channels[SSU_CHANNEL].send.await_args.kwargs["content"], f"🔔 <@&{SSU_PING_ROLE}>")
         await self.cog.apply_action(staff, "offline")
         self.assertEqual(list(self.messages[SSU_CHANNEL]), [10, 12])
         self.assertEqual(list(self.messages[VOTE_CHANNEL]), [20, 23])
@@ -174,6 +174,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         for channel, message_id in ((SSU_CHANNEL, 12), (VOTE_CHANNEL, 23)):
             self.assertEqual(self.messages[channel][message_id].embeds[0].colour.value, CLOSED_RED)
         self.assertEqual(staff.edit_original_response.await_args.kwargs["view"].children[0].accent_colour.value, CLOSED_RED)
+        for channel_id in (SSU_CHANNEL, VOTE_CHANNEL):
+            notice = self.channels[channel_id].send.await_args.kwargs
+            self.assertIsNone(notice["content"])
+            self.assertEqual(notice["allowed_mentions"].to_dict(), {"parse": []})
         self.assertIn("em breve", self.messages[VOTE_CHANNEL][23].embeds[0].description)
         self.assertEqual({key: self.state[key] for key in self.initial}, self.initial)
 
@@ -190,6 +194,16 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             channel.send.assert_awaited_once()
         self.assertTrue(await restarted.sync())
         self.assertEqual(self.edits.await_count, 2)
+
+    async def test_pending_legacy_closure_ignores_old_dev_ping_flag(self):
+        from python_bot.cogs.session import change_session
+
+        change_session(self.state, "offline")
+        self.state["sessaoTeste"]["avisos"]["sessao"]["mencionar_dev"] = True
+        self.assertTrue(await self.cog.sync())
+        for channel in self.channels.values():
+            self.assertIsNone(channel.send.await_args.kwargs["content"])
+            self.assertEqual(channel.send.await_args.kwargs["allowed_mentions"].to_dict(), {"parse": []})
 
     async def test_cancel_ends_the_poll_without_a_result(self):
         staff = self.interaction(staff=True)

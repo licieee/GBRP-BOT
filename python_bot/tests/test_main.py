@@ -11,8 +11,7 @@ from python_bot.cogs.police import Police
 class StartupTests(unittest.IsolatedAsyncioTestCase):
     def test_python_keys_match_registered_cogs(self):
         self.assertEqual(python_command_keys(), {
-            ("atualizar", "rg"), ("painel", "whitelist"), ("ssu", "on"),
-            ("ssu", "off"), ("votacao", "manual"), ("votacao", "cancelar"), ("sessao",),
+            ("atualizar", "rg"), ("painel", "whitelist"), ("sessao",),
             ("funcional",), ("rg",), ("rg-editar",), ("rg-apagar",), ("rg-verificar",), ("painel-rg",), ("historico",),
             ("banco", "consultar"), ("cassino",), ("comunicado", "criar"), ("empresa", "banco"),
             ("faccao", "consultar"), ("painel", "policiais"),
@@ -74,6 +73,43 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             ), self.assertLogs("GBRP.Bot", level="ERROR"):
                 await bot.setup_hook()
         group.delete.assert_not_awaited()
+
+    async def test_session_sync_retires_only_the_expected_groups_after_publish(self):
+        for failure in (False, True):
+            with self.subTest(sync_failure=failure):
+                retired = []
+
+                def group(name, *paths):
+                    options = [SimpleNamespace(name=path, type=discord.AppCommandOptionType.subcommand, options=[])
+                               for path in paths]
+                    return SimpleNamespace(name=name, type=discord.AppCommandType.chat_input,
+                                           options=options, delete=AsyncMock())
+
+                old_ssu = group("ssu", "on", "off")
+                old_vote = group("votacao", "manual", "cancelar")
+                unrelated = group("legado", "outro")
+
+                async def publish(_, __, payload):
+                    if payload["name"] == "sessao":
+                        if failure:
+                            raise discord.HTTPException(Mock(status=503), "Discord indisponível")
+                        retired.append("sessao")
+
+                async def delete():
+                    retired.append("delete")
+
+                for command in (old_ssu, old_vote):
+                    command.delete.side_effect = delete
+
+                store = AsyncMock()
+                store.read.return_value = {"rgs": {}}
+                async with GBRPBot(store) as bot:
+                    with patch.object(bot.tree, "fetch_commands", AsyncMock(return_value=[old_ssu, old_vote, unrelated])), patch.object(
+                        bot.http, "upsert_guild_command", AsyncMock(side_effect=publish),
+                    ), self.assertLogs("GBRP.Bot", level="INFO"):
+                        await bot.setup_hook()
+                self.assertEqual(retired, [] if failure else ["sessao", "delete", "delete"])
+                unrelated.delete.assert_not_awaited()
 
     async def test_unported_command_gets_ephemeral_reply(self):
         bot = GBRPBot(None)

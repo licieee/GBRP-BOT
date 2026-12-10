@@ -8,10 +8,9 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 
-from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
+from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, VOTE_CHANNEL
 from ..presentation import ACCENTS, embed_card, recolour_card
 from ..runtime_logging import LOG, log_discord_failure
 from ..storage import MySQLStorage, connection_lost
@@ -93,15 +92,6 @@ def tally(choices: list[str], ballots) -> tuple[list[int], int]:
 
 
 class SSU(commands.Cog):
-    ssu = app_commands.Group(
-        name="ssu", description="Liga ou fecha SSU", guild_ids=[GUILD_ID],
-        default_permissions=discord.Permissions.none(),
-    )
-    votacao = app_commands.Group(
-        name="votacao", description="Votação do horário SSU", guild_ids=[GUILD_ID],
-        default_permissions=discord.Permissions.none(),
-    )
-
     def __init__(self, bot: commands.Bot, store: MySQLStorage):
         self.bot, self.store = bot, store
         self._announce_lock = asyncio.Lock()
@@ -114,18 +104,6 @@ class SSU(commands.Cog):
 
     def cog_unload(self):
         self.scheduled.cancel()
-
-    @staticmethod
-    async def staff_command(interaction):
-        allowed = (
-            interaction.guild_id == GUILD_ID and isinstance(interaction.user, discord.Member)
-            and any(role.id in STAFF_ROLES for role in interaction.user.roles)
-        )
-        if allowed:
-            await interaction.response.defer(ephemeral=True)
-        else:
-            await interaction.response.send_message("Só a staff pode usar este recurso.", ephemeral=True)
-        return allowed
 
     async def channel(self, channel_id: int):
         channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
@@ -152,7 +130,8 @@ class SSU(commands.Cog):
                 colour=0x25AA78 if on else 0xEF5757,
             )
             card.add_field(name="Situação", value="🟢 Online" if on else "🔴 Offline")
-            message = await channel.send(content=PING, embed=card, allowed_mentions=MENTIONS)
+            message = await channel.send(content=PING if on else None, embed=card,
+                                         allowed_mentions=MENTIONS if on else discord.AllowedMentions.none())
 
             def remember(state):
                 saved = state.setdefault("ssu", {})
@@ -210,7 +189,7 @@ class SSU(commands.Cog):
     async def open_vote(self, choices: list[str]):
         async with self._vote_lock:
             if await self.current_vote():
-                raise VoteError("Já existe votação aberta. Use `/votacao cancelar`.")
+                raise VoteError("Já existe votação aberta. Use `/sessao`.")
             end = int(time.time()) + 1800
             channel = await self.channel(VOTE_CHANNEL)
             message = await channel.send(f"🔔 {PING}", embed=vote_embed(choices, end), allowed_mentions=MENTIONS)
@@ -318,58 +297,6 @@ class SSU(commands.Cog):
             for emoji in old:
                 with log_discord_failure(LOG, "Falha em operação secundária de Servidor e votação."):
                     await message.remove_reaction(emoji, payload.member)
-
-    @ssu.command(name="on", description="Liga o SSU")
-    async def on(self, interaction: discord.Interaction):
-        await self.change_status(interaction, True)
-
-    @ssu.command(name="off", description="Fecha o SSU")
-    async def off(self, interaction: discord.Interaction):
-        await self.change_status(interaction, False)
-
-    async def change_status(self, interaction, on):
-        if not await self.staff_command(interaction):
-            return
-        status = "ligado" if on else "fechado"
-        try:
-            changed = await self.switch(on)
-            text = f"SSU {status}!" if changed else f"SSU já estava {status}."
-        except VoteError as error:
-            log.warning("Canal indisponível para /ssu %s.", "on" if on else "off", exc_info=True)
-            text = str(error)
-        except Exception as error:
-            if not connection_lost(error):
-                raise
-            log.exception("Falha de conexão com o MySQL durante /ssu %s.", "on" if on else "off")
-            text = "O MySQL está indisponível. Tente mudar o status do SSU novamente em instantes."
-        await interaction.edit_original_response(content=text)
-
-    @votacao.command(name="manual", description="Abre votação manual")
-    @app_commands.describe(horarios="Ex: 13:00 17:30 18:30")
-    async def manual(self, interaction: discord.Interaction, horarios: str | None = None):
-        if not await self.staff_command(interaction):
-            return
-        choices = parse_hours(horarios)
-        if not choices:
-            await interaction.edit_original_response(content="Horários inválidos. Exemplo: `13:00 17:30 18:30`.")
-            return
-        try:
-            await self.open_vote(choices)
-            text = "Votação aberta por 30 minutos. O SSU será ligado manualmente."
-        except VoteError as error:
-            text = str(error)
-        await interaction.edit_original_response(content=text)
-
-    @votacao.command(name="cancelar", description="Cancela a votação atual")
-    async def cancelar(self, interaction: discord.Interaction):
-        if not await self.staff_command(interaction):
-            return
-        try:
-            canceled = await self.close_vote(cancel=True)
-            text = "Votação cancelada." if canceled else "Não havia votação aberta."
-        except VoteError as error:
-            text = str(error)
-        await interaction.edit_original_response(content=text)
 
     @tasks.loop(seconds=30)
     async def scheduled(self):

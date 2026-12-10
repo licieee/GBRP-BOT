@@ -1,4 +1,4 @@
-"""Experimental session controls, independent from the original SSU commands."""
+"""Session panel, notices and voting."""
 
 import asyncio
 import re
@@ -11,17 +11,18 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from ..config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, STAFF_ROLES, VOTE_CHANNEL
+from ..config import GUILD_ID, SSU_CHANNEL, SSU_PING_ROLE, STAFF_ROLES, VOTE_CHANNEL
 from ..panel_ui import send_panel
 from ..runtime_logging import LOG, LoggedView
 from .economy import Form, in_roles
 from .rg import CharacterError
-from .session_cards import BALLOT_EMOJIS, EMBED_VERSION, FOOTER, action_card, notice_card, panel_card
+from .session_cards import BALLOT_EMOJIS, EMBED_VERSION, FOOTER, LEGACY_FOOTER, action_card, notice_card, panel_card
 from .ssu import parse_hours
 
 STAFF_ONLY = "O uso deste painel é exclusivo para membros da equipe."
 CHANNELS = {"sessao": SSU_CHANNEL, "votacao": VOTE_CHANNEL}
-DEV_ONLY = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(DEVELOPER_ID)], replied_user=False)
+SESSION_ROLE_MENTIONS = discord.AllowedMentions(everyone=False, users=False,
+                                               roles=[discord.Object(SSU_PING_ROLE)], replied_user=False)
 NO_MENTIONS = discord.AllowedMentions.none()
 
 
@@ -56,11 +57,17 @@ def poll_fields(fields):
     return {"horarios": hours, "clima": weather(fields["temperatura"]), "votos": {}}
 
 
-def prepare_notice(current, destination, kind, *, notify=True):
+def prepare_notice(current, destination, kind):
     previous = current["avisos"].get(destination, {}).get("versao", 0)
     current["avisos"][destination] = {
-        "tipo": kind, "versao": max(time.time_ns() // 1_000_000, previous + 1), "mencionar_dev": notify,
+        "tipo": kind, "versao": max(time.time_ns() // 1_000_000, previous + 1),
     }
+
+
+def notification_content(kind, destination):
+    if (kind, destination) in {("votacao", "votacao"), ("online", "sessao")}:
+        return f"🔔 <@&{SSU_PING_ROLE}>"
+    return None
 
 
 def notice_pending(current, destination):
@@ -85,7 +92,7 @@ def change_session(state, action, poll=None):
     else:
         current.pop("votacao", None)
         prepare_notice(current, "sessao", action)
-        prepare_notice(current, "votacao", action, notify=False)
+        prepare_notice(current, "votacao", action)
 
 
 class SessionBallot(LoggedView):
@@ -126,7 +133,7 @@ class SessionPanel(LoggedView):
                 return await i.edit_original_response(content=str(error))
             await self.cog.apply_action(i, "votacao", poll)
 
-        await interaction.response.send_modal(Form("Votação de horário · Sessão de teste", (
+        await interaction.response.send_modal(Form("Votação de horário · Sessão", (
             ("hora1", "Horário 1", 8, 1), ("hora2", "Horário 2", 8, 1), ("hora3", "Horário 3", 8, 1),
             ("temperatura", "Temperatura em °C", 12, 1),
         ), submit))
@@ -166,7 +173,7 @@ class Session(commands.Cog):
         self.ballot.stop()
         self.retry_publications.cancel()
 
-    @app_commands.command(name="sessao", description="Abre o painel de teste de sessão da equipe")
+    @app_commands.command(name="sessao", description="Abre o painel de sessão da equipe")
     @app_commands.guilds(GUILD_ID)
     async def open_panel(self, interaction: discord.Interaction):
         if not in_roles(interaction, STAFF_ROLES):
@@ -273,6 +280,7 @@ class Session(commands.Cog):
         message = channel.get_partial_message(int(posted["id"]))
         try:
             await message.edit(
+                content=notification_content(current["avisos"][destination]["tipo"], destination),
                 embed=notice_card(current, destination, logo=guild_logo(channel.guild)), view=view,
                 allowed_mentions=NO_MENTIONS,
             )
@@ -288,21 +296,21 @@ class Session(commands.Cog):
     async def publish(self, channel, current, destination, previous):
         desired = current["avisos"][destination]
         card = notice_card(current, destination, logo=guild_logo(channel.guild))
-        notified = desired["mencionar_dev"]
+        content = notification_content(desired["tipo"], destination)
         view = self.notice_view(current, destination)
         receipt = {"versao": desired["versao"]}
         after = card.timestamp - timedelta(seconds=5)
         # Adopt an announcement the bot sent before a lost response or a restart.
         async for message in channel.history(limit=50, after=after):
             if message.author.id == self.bot.user.id and any(
-                item.footer.text == FOOTER and item.timestamp == card.timestamp
+                item.footer.text in {FOOTER, LEGACY_FOOTER} and item.timestamp == card.timestamp
                 for item in message.embeds
             ):
                 break
         else:
             message = await channel.send(
-                content=f"🔔 <@{DEVELOPER_ID}>" if notified else None, embed=card, view=view,
-                allowed_mentions=DEV_ONLY if notified else NO_MENTIONS,
+                content=content, embed=card, view=view,
+                allowed_mentions=SESSION_ROLE_MENTIONS if content else NO_MENTIONS,
                 nonce=f"st:{destination}:{desired['versao']}",
             )
             receipt["versaoVisual"] = EMBED_VERSION

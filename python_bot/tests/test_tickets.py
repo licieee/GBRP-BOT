@@ -5,7 +5,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 
 from python_bot.cogs.rg import CharacterError
-from python_bot.cogs.tickets import GUILD_ID, SUPPORT, TicketButton, Tickets, channel_name, reserve_ticket, ticket_card, tickets
+from python_bot.cogs.tickets import (
+    GUILD_ID, SUPPORT, PublicPanel, TicketButton, Tickets, channel_name, reserve_ticket, ticket_card,
+    tickets, transcript_component_text,
+)
+from python_bot.panel_ui import panel_layout
 
 OWNER = "111111111111111111"
 
@@ -45,6 +49,16 @@ class TicketTests(unittest.TestCase):
         self.assertTrue(TicketButton("rename", row["id"]).item.custom_id.startswith("t42:rename:"))
 
 
+    def test_transcript_keeps_the_visible_component_text(self):
+        card = discord.Embed(title="Atendimento", description="Solicitação")
+        card.set_thumbnail(url="https://example.com/usuario.png")
+        card.add_field(name="Status", value="Aberto")
+        layout = panel_layout(card)
+        received = [discord.components.Container(layout.to_components()[0], None)]
+        self.assertEqual(list(transcript_component_text(received)),
+                         ["# Atendimento", "Solicitação", "**Status** • Aberto"])
+
+
 class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.state = {}
@@ -71,6 +85,24 @@ class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
         check_delays.start()
         self.addCleanup(check_delays.stop)
 
+    async def test_public_category_waits_for_confirmation_before_opening_the_form(self):
+        panel = PublicPanel(self.cog)
+        panel.control._values = ["denuncia"]
+        self.interaction.response = SimpleNamespace(
+            is_done=lambda: False, send_message=AsyncMock(), send_modal=AsyncMock(),
+        )
+        await panel.open(self.interaction)
+        self.guild.create_text_channel.assert_not_awaited()
+        self.interaction.response.send_modal.assert_not_awaited()
+        payload = self.interaction.response.send_message.await_args.kwargs
+        self.assertTrue(payload["ephemeral"])
+        self.assertTrue(await payload["view"].interaction_check(self.interaction))
+        button = next(item for item in payload["view"].walk_children()
+                      if isinstance(item, discord.ui.Button) and item.label == "Abrir ticket")
+        await button.callback(self.interaction)
+        self.interaction.response.send_modal.assert_awaited_once()
+        self.guild.create_text_channel.assert_not_awaited()
+
     async def test_each_ticket_opens_in_its_own_private_category(self):
         for kind, category_id in (
             ("denuncia", 1580243524643721437), ("apelacao", 1580243901200081078),
@@ -88,7 +120,7 @@ class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(allowed["roles"], expected_roles)
                 self.assertNotIn("everyone", allowed["parse"])
                 for role_id in expected_roles:
-                    self.assertIn(f"<@&{role_id}>", welcome["view"].children[0].children[0].content)
+                    self.assertIn(f"<@&{role_id}>", welcome["view"].children[0].content)
                 self.assertEqual(row["cat"], kind)
                 self.assertEqual(row["state"], "open")
 

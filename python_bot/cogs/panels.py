@@ -12,7 +12,6 @@ from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .economy import Form
 from .rg import CharacterError, mention_character
-from .ssu import parse_hours, VoteError
 from .whitelist import REVIEW_CHANNEL, respond
 
 LEVELS = {
@@ -28,10 +27,13 @@ def admin_level(interaction):
 
 
 def dashboard(state):
-    card = embed_card(section="Administração", title="⚙️ Painel administrativo",
+    card = embed_card(section="Administração", title="⚙️ Gramado Brasil Roleplay — Painel Administrativo", colour=0x166534,
                       description="Acompanhe as filas da equipe e o estado do servidor.")
-    status = {"on": "🟢 Online", "off": "🔴 Offline"}.get(state.get("ssu", {}).get("estado"), "⚪ Sem estado")
-    ballot = "Aberta" if state.get("votacao", {}).get("atual") else "Fechada"
+    notices = state.get("sessaoTeste", {}).get("avisos", {})
+    status = {"online": "🟢 Online", "offline": "🔴 Offline"}.get(
+        notices.get("sessao", {}).get("tipo"), "⚪ Sem estado"
+    )
+    ballot = "Aberta" if notices.get("votacao", {}).get("tipo") == "votacao" else "Fechada"
     card.add_field(name="📡 Operação do servidor", value=f"{status} · votação **{ballot}**", inline=False)
     card.add_field(name="📥 Fila de análise", value=(
         f"**{len(state.get('pendentes', {}))}** pedidos de whitelist · **{len(state.get('rg_pendentes', {}))}** solicitações de RG"
@@ -40,7 +42,7 @@ def dashboard(state):
         f"**{len(state.get('rgs', {}))}** RGs · **{len(state.get('policial', {}).get('registros', {}))}** registros policiais\n"
         f"**{len(state.get('disciplina', {}).get('registros', {}))}** registros disciplinares · **{len(state.get('falhas', []))}** falhas registradas"
     ), inline=False)
-    return card
+    return card.set_footer(text="Dados sob demanda • Botões protegidos por cargo")
 
 
 class AdminView(LoggedView):
@@ -132,38 +134,9 @@ class AdminView(LoggedView):
         ), change))
 
     async def server_menu(self, interaction):
-        if admin_level(interaction) < 3:
-            return await respond(interaction, "Operação de SSU exige nível administrativo 3.")
-        view = LoggedView(timeout=300)
-        owner = interaction.user.id
-        for name, action in (("Ligar SSU", "on"), ("Fechar SSU", "off"),
-                             ("Abrir votação padrão", "vote"), ("Cancelar votação", "cancel")):
-            button = discord.ui.Button(label=name)
-            async def select(i, operation=action):
-                if i.user.id != owner or admin_level(i) < 3:
-                    return await respond(i, "Sem autorização.")
-                cog = self.cog.bot.get_cog("SSU")
-                if not cog:
-                    return await respond(i, "Cog SSU indisponível.")
-                await i.response.defer(ephemeral=True)
-                try:
-                    if operation in {"on", "off"}:
-                        changed = await cog.switch(operation == "on")
-                    elif operation == "vote":
-                        await cog.open_vote(parse_hours(None))
-                        changed = True
-                    else:
-                        changed = await cog.close_vote(cancel=True)
-                except VoteError as error:
-                    return await respond(i, str(error))
-                await send_panel(i, embed_card(section="Administração", title="📡 SSU e votação",
-                                               description="Estado atualizado." if changed else "O estado já estava conforme solicitado."),
-                                 view)
-            button.callback = select
-            view.add_item(button)
         await send_panel(
-            interaction, embed_card(section="Administração", title="📡 SSU e votação",
-                                    description="Controle o status da cidade e a votação padrão."), view,
+            interaction, embed_card(section="Administração", title="📡 Sessão e votação",
+                                    description="Use **/sessao** para abrir ou encerrar a sessão e gerenciar a votação."),
         )
 
 

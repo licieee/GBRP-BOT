@@ -2,6 +2,8 @@
 
 import re
 
+import discord
+
 from .bank_markets import PRODUCTS, WEEK, basis_points, integer, markets, new_coin, portfolio
 from .bank_operations import (
     CONVERTING, LEVELS, cancel_conversion, close_account, company_for, decide_dividend, delist,
@@ -9,7 +11,7 @@ from .bank_operations import (
 )
 from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import (
-    ECON_ADMIN, FACTION, MAX_BALANCE, available, cents, company_status, credit, debit, economy,
+    BANK_OPEN, ECON_ADMIN, FACTION, MAX_BALANCE, available, cents, company_status, credit, debit, economy,
     funds, identifier, in_roles, ledger, locked, statement_file,
 )
 from .rg import CharacterError, mention_character
@@ -44,36 +46,36 @@ class AdminBank:
         pending = sum(r.get("tipo") == "dividendo" and r.get("status") in {"pendente", "agendado"}
                       for r in e["pendencias"].values())
         count = sum(company_status(c) != "encerrada" for c in e["empresas"].values())
-        card = self.card(i, ADMIN, "🏦 Administração do Banrisul RP", (
-            f"### Carteira do banco\n**{len(e['contas'])}** contas pessoais · **{count}** empresas · **{len(e['ativos'])}** ativos BVG\n\n"
-            f"## Fila de acompanhamento\n**{fines}** multas ativas · **{pending}** dividendos pendentes · "
-            f"**{len(e['alertasFinanceiros'])}** alertas reservados"
-        ), roles=ECON_ADMIN)
-        accounts = (
-            ("Publicar banco", self.publish_bank, "🏦", PRIMARY),
-            ("Ver empresas", self.companies, "🏢", PRIMARY),
-            ("Consultar contas", self.staff_accounts, "🔍", PRIMARY),
-            ("Carteiras de facção", lambda j: self.staff_accounts(j, faction=True), "💼", PRIMARY),
-        )
-        adjustments = (
-            ("Pagar assalto RP", self.faction_rewards(), "🎭", SUCCESS),
-            ("Adicionar dinheiro", self.adjust_form(True), "➕", SUCCESS),
-            ("Debitar dinheiro", self.adjust_form(False), "➖", DANGER),
-            ("Remover conta", self.remove_account_form(), "🗄️", DANGER),
-        )
-        services = (
-            ("Gerenciar comunicados", self.bank_notices, "📢", PRIMARY),
-            ("Gerenciar investimentos", self.staff_markets, "📈", PRIMARY),
-            ("Gerenciar salários", self.staff_salary, "💵", PRIMARY),
-            ("Gerenciar cassino", self.staff_casino, "🎰", PRIMARY),
-            ("Configurar canais e taxa RP", self.channel_form(), "⚙️", PRIMARY),
-        )
-        for group, buttons in (("Contas e atendimento", accounts), ("Lançamentos e baixa de conta", adjustments),
-                               ("Serviços e configuração", services)):
-            card.action_group(group)
-            for label, action, icon, tone in buttons:
-                card.button(label, action, emoji=icon, style=tone)
-        navigation(card, self.staff)
+        company_channel = e["config"].get("canalEmpresas")
+        card = self.card(i, ADMIN, "🛡️ BANRISUL RP | Central Administrativa", (
+            "💙 **Bem-vindo ao gerenciamento da economia de Gramado.**\n"
+            "Todos os recursos administrativos estão organizados abaixo. Cada ação é restrita à staff, "
+            "registrada em auditoria e realizada com saldos do servidor.\n\n"
+            f"**👤 Contas cadastradas** • **{len(e['contas'])}** contas\n"
+            f"**🏢 Empresas registradas** • **{count}** empresas\n**📈 Ativos na BVG** • **{len(e['ativos'])}** listados\n"
+            f"**🚔 Multas em aberto** • **{fines}** registros\n**🪙 Dividendos pendentes** • **{pending}** solicitações\n"
+            f"**🔒 Alertas financeiros** • **{len(e['alertasFinanceiros'])}** comunicados novos\n\n"
+            f"## 📢 Publicação de registros\n**Abertura bancária:** <#{e['config'].get('canalAbertura') or BANK_OPEN}>\n"
+            f"**Cadastro de empresas:** {f'<#{company_channel}>' if company_channel else '⚠️ Canal ainda não configurado.'}\n\n"
+            "## 🧭 Navegação\n**Empresas:** cadastro, BVG e dividendos em **Ver empresas**.\n"
+            "**Tesouraria:** acompanhe débitos, recompensas RP e operações por conta.\n"
+            "**Inteligência:** comunicados em gerenciamento individual. Logs no canal de auditoria."
+        ), roles=ECON_ADMIN, footer="Equipe administrativa • Gramado Brasil Roleplay • Logs obrigatórios")
+        for row in (
+            (("Publicar banco", self.publish_bank, PRIMARY), ("Ver empresas", self.companies, PRIMARY),
+             ("Consultar contas", self.staff_accounts, PRIMARY)),
+            (("Pagar assalto RP", self.faction_rewards(), PRIMARY), ("Adicionar dinheiro", self.adjust_form(True), SUCCESS),
+             ("Remover conta", self.remove_account_form(), DANGER)),
+            (("Gerenciar comunicados", self.bank_notices, PRIMARY), ("Atualizar painel", self.staff, discord.ButtonStyle.secondary)),
+            (("Gerenciar investimentos", self.staff_markets, PRIMARY), ("Gerenciar salários", self.staff_salary, PRIMARY),
+             ("Gerenciar cassino", self.staff_casino, PRIMARY)),
+            (("Debitar dinheiro", self.adjust_form(False), DANGER),
+             ("Carteiras de facção", lambda j: self.staff_accounts(j, faction=True), PRIMARY),
+             ("Configurar canais e taxa RP", self.channel_form(), PRIMARY)),
+        ):
+            card.new_row()
+            for label, action, style in row:
+                card.button(label, action, style=style)
         await present(i, card, edit=True)
 
     async def staff_accounts(self, i, page=0, faction=False):

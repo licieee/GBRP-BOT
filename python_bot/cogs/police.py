@@ -267,15 +267,13 @@ class Police(commands.Cog):
         session = PoliceSession(interaction.user.id, allowed)
         card = session.card(interaction, "🚔 Central de operações policiais", summary)
         if access:
-            for group, actions in (("Atendimento e registros", PERSON_ACTIONS[:2]), ("Revisão e publicações", PERSON_ACTIONS[2:])):
-                card.action_group(group)
+            for actions in (PERSON_ACTIONS[:2], PERSON_ACTIONS[2:]):
+                card.new_row()
                 for action, label, emoji in actions:
                     card.button(label, lambda i, a=action, title=label: self.select_person(i, a, title), emoji=emoji)
-            card.action_group("Monitoramento")
+            card.new_row()
             card.button("Procurados e mandados", self.wanted, emoji="🚨")
         if in_roles(interaction, POLICE_FINANCE_ROLES):
-            if not access:
-                card.action_group("Autorizações financeiras")
             card.button("Inteligência financeira", self.financial, emoji="💳")
         await present(interaction, card, edit=True)
 
