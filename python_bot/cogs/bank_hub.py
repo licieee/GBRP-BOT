@@ -160,14 +160,20 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
         body = f"**Valor do lançamento** `{funds(receipt.get('valor') or 0)}`"
         if receipt.get("motivo"):
             body += f"\n**Descrição** {text_value(receipt['motivo'], 150)}"
-        if receipt.get("empresa"):
+        if receipt.get("nomeEmpresa"):
+            body += f"\n**Empresa** {text_value(receipt['nomeEmpresa'])}"
+        elif receipt.get("empresa"):
             body += f"\n**Empresa** `{receipt['empresa']}`"
+        if receipt.get("evento"):
+            body += f"\n**Evento RP** `{receipt['evento']}`"
         if receipt.get("operacao"):
             body += f"\n**Operação** `{receipt['operacao']}`"
         if receipt.get("solicitacao"):
             body += f"\n**Pedido** `{receipt['solicitacao']}`"
         if receipt.get("ordem"):
             body += f"\n**Ordem BVG** `{receipt['ordem']}`"
+        if receipt.get("divisao"):
+            body += f"\n\n## Destinatários\n{receipt['divisao']}"
         title = "✅ Comprovante PIX" if str(receipt.get("tipo")).startswith("pix") else "✅ Operação registrada"
         card = self.card(i, section, title, body, protocol=receipt["id"])
         if back:
@@ -188,10 +194,15 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
 
     async def audit_receipt(self, actor, receipt):
         uid = receipt.get("uid")
+        detail = (f"Titular {uid} • Conta {receipt.get('conta') or receipt.get('empresa') or '—'}\n"
+                  f"Valor {funds(receipt.get('valor') or 0)} • Recibo {receipt['id']}\n"
+                  f"Motivo: {text_value(receipt.get('motivo') or '—', 260)}")
+        if receipt.get("evento"):
+            detail += f"\nEvento RP `{receipt['evento']}`"
+        if receipt.get("divisao"):
+            detail += f"\n\n## Destinatários\n{receipt['divisao']}"
         await self.cog.audit(actor, receipt.get("tipo", "Operação financeira").replace("_", " ").capitalize(),
-                             f"Titular {uid} • Conta {receipt.get('conta') or receipt.get('empresa') or '—'}\n"
-                             f"Valor {funds(receipt.get('valor') or 0)} • Recibo {receipt['id']}\n"
-                             f"Motivo: {text_value(receipt.get('motivo') or '—', 260)}")
+                             detail)
 
     async def fetch_text_channel(self, channel_id, *, restricted=False):
         channel = self.bot.get_channel(int(channel_id)) or await self.bot.fetch_channel(int(channel_id))
