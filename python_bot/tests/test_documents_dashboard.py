@@ -161,20 +161,42 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         await choose.callback(actor)
         modal = actor.response.send_modal.await_args.args[0]
         self.assertEqual(set(modal.fields), {"dias", "motivo"})
+        select = next(item for item in modal.walk_children() if isinstance(item, discord.ui.Select))
+        self.assertEqual((select.min_values, select.max_values, select.required), (1, 2, True))
+        self.assertEqual([option.label for option in select.options], ["Colt M1911", "Beretta M9"])
+        select._values = ["beretta_m9"]
         self.store.state["rgs"][str(OWNER)]["numero"] = "RG2"
         with self.assertRaisesRegex(CharacterError, "aprovado e atual"):
             await modal.callback(actor, {"dias": "30", "motivo": "Fundamentação RP"})
         self.assertFalse(self.store.state["documentos"])
+        self.store.state["rgs"][str(OWNER)]["numero"] = "RG1"
+        await modal.callback(actor, {"dias": "30", "motivo": "Fundamentação RP"})
+        permit, = self.store.state["documentos"].values()
+        self.assertEqual(permit["armas"], ["beretta_m9"])
 
     async def test_permit_issue_and_status_change_register_audit(self):
         actor = self.interaction(HIGH_COMMAND_ROLE)
         await self.cog.open_issue_form(actor)
         issue = actor.response.send_modal.await_args.args[0]
         actor.response.is_done = lambda: True
-        await issue.callback(actor, {"titular": f"{OWNER} 1", "dias": "30", "motivo": "Fundamentação RP"})
+        values = {"titular": f"{OWNER} 1", "dias": "30", "motivo": "Fundamentação RP"}
+        with self.assertRaisesRegex(CharacterError, "Selecione um ou os dois modelos"):
+            await issue.callback(actor, values)
+        self.assertFalse(self.store.state["documentos"])
+        payload = issue.to_dict()["components"]
+        fields = {field.custom_id: values[name] for name, field in issue.fields.items()}
+        for label in payload:
+            component = label["component"]
+            if component["type"] == 3:
+                component["values"] = ["beretta_m9", "colt_m1911"]
+            else:
+                component["value"] = fields[component["custom_id"]]
+        await issue._scheduled_task(actor, payload, {})
         permit = next(row for row in self.store.state["documentos"].values() if row["tipo"] == "porte")
+        self.assertEqual(permit["armas"], ["colt_m1911", "beretta_m9"])
         self.audit.assert_awaited_once()
         actor.edit_original_response.assert_awaited_once()
+        self.assertIn("Colt M1911, Beretta M9", str(actor.edit_original_response.await_args.kwargs["view"].to_components()))
 
         await self.cog.open_manage_form(actor, selected=(permit["id"], "suspender"))
         manage = actor.response.send_modal.await_args.args[0]
@@ -184,6 +206,7 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         actor.user.roles.append(SimpleNamespace(id=HIGH_COMMAND_ROLE))
         await manage.callback(actor, {"dias": "3", "motivo": "Teste RP"})
         self.assertEqual(self.store.state["documentos"][permit["id"]]["status"], "suspenso")
+        self.assertEqual(self.store.state["documentos"][permit["id"]]["armas"], ["colt_m1911", "beretta_m9"])
         self.assertEqual(self.audit.await_count, 2)
 
     async def test_register_and_issue_use_one_role_one_rg_and_one_record(self):

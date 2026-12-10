@@ -172,8 +172,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
             body += f"\n**Pedido** `{receipt['solicitacao']}`"
         if receipt.get("ordem"):
             body += f"\n**Ordem BVG** `{receipt['ordem']}`"
-        if receipt.get("divisao"):
-            body += f"\n\n## Destinatários\n{receipt['divisao']}"
+        if receipt.get("destinatarios"):
+            body += f"\n\n## Destinatários\n{receipt['destinatarios']}"
         title = "✅ Comprovante PIX" if str(receipt.get("tipo")).startswith("pix") else "✅ Operação registrada"
         card = self.card(i, section, title, body, protocol=receipt["id"])
         if back:
@@ -199,8 +199,8 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
                   f"Motivo: {text_value(receipt.get('motivo') or '—', 260)}")
         if receipt.get("evento"):
             detail += f"\nEvento RP `{receipt['evento']}`"
-        if receipt.get("divisao"):
-            detail += f"\n\n## Destinatários\n{receipt['divisao']}"
+        if receipt.get("destinatarios"):
+            detail += f"\n\n## Destinatários\n{receipt['destinatarios']}"
         await self.cog.audit(actor, receipt.get("tipo", "Operação financeira").replace("_", " ").capitalize(),
                              detail)
 

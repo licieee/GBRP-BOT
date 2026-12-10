@@ -458,7 +458,7 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(modal.fields), ["valor"])
         return modal
 
-    async def test_faction_event_splits_total_and_confirmation_is_idempotent(self):
+    async def test_assalto_splits_total_and_confirmation_is_idempotent(self):
         admin = self.interaction(id=101, roles=ECON_ADMIN)
         admin.guild = SimpleNamespace(id=GUILD_ID, fetch_member=AsyncMock(return_value=SimpleNamespace(
             bot=False, roles=[SimpleNamespace(id=FACTION)],
@@ -468,10 +468,10 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         types = self.control(admin, discord.ui.Select)
         types._values = ["assalto"]
         await types.callback(admin)
-        self.assertEqual(self.control(admin, discord.ui.UserSelect).min_values, 4)
-        types._values = ["evento"]
-        await types.callback(admin)
+        self.assertEqual(self.control(admin, discord.ui.UserSelect).min_values, 1)
         modal = await self.choose_credit_profiles(admin, SECOND)
+        with self.assertRaisesRegex(CharacterError, r"pelo menos R\$ 0,01"):
+            await modal.callback(admin, {"valor": "0,01"})
         await modal.callback(admin, {"valor": "3,01"})
         self.validate(self.view(admin))
         self.assertIn(f"<@{OWNER}> (personagem 2) • **Marina** • `R$ 1,51`", self.card_text(admin))
@@ -485,21 +485,45 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         event, = e["eventosRp"].values()
         self.assertTrue(event["id"].startswith("EVT-"))
         self.assertEqual(event["referencia"], event["id"])
+        self.assertEqual(event["tipo"], "assalto")
         self.assertEqual(event["valor"], 301)
         self.assertEqual(len(event["recibos"]), 2)
         self.assertEqual(e["movimentos"][-1]["evento"], event["id"])
         self.assertIn(event["id"], self.card_text(admin))
         self.assertEqual(admin.guild.fetch_member.await_count, 2)
 
-    async def test_staff_personal_credit_splits_total_and_rolls_back_on_balance_limit(self):
+    async def test_solo_assalto_and_multi_recipient_event_pay_the_full_entered_amount(self):
+        self.hub.member_roles = AsyncMock(return_value={str(FACTION)})
+        solo = self.interaction(106, ECON_ADMIN)
+        await self.hub.credit_profiles(solo, "assalto")
+        members = self.control(solo, discord.ui.UserSelect)
+        members._values = [SimpleNamespace(id=OTHER, bot=False)]
+        await members.callback(solo)
+        await self.control(solo, discord.ui.Button, label="Informar valor").callback(solo)
+        solo_modal = solo.response.send_modal.await_args.args[0]
+        self.assertEqual(solo_modal.limits["valor"][2], "Valor total em R$")
+        await solo_modal.callback(solo, {"valor": "3,01"})
+        await self.control(solo, discord.ui.Button, label="Confirmar").callback(solo)
+        self.assertEqual(self.store.state["economia"]["contas"][B]["sujo"], 301)
+
+        event = self.interaction(107, ECON_ADMIN)
+        await self.hub.credit_profiles(event, "evento")
+        event_modal = await self.choose_credit_profiles(event, A)
+        self.assertEqual(event_modal.limits["valor"][2], "Valor por destinatário em R$")
+        await event_modal.callback(event, {"valor": "0,01"})
+        self.assertIn("**Valor total** `R$ 0,02`", self.card_text(event))
+        await self.control(event, discord.ui.Button, label="Confirmar").callback(event)
+        e = self.store.state["economia"]
+        self.assertEqual([e["contas"][key]["sujo"] for key in (A, B)], [1, 302])
+        self.assertEqual([row["valor"] for row in e["eventosRp"].values()], [301, 2])
+
+    async def test_staff_personal_credit_pays_each_recipient_and_rolls_back_on_balance_limit(self):
         admin = self.interaction(103, ECON_ADMIN)
         await self.hub.staff(admin)
         await self.control(admin, discord.ui.Button, label="Adicionar dinheiro").callback(admin)
         await self.control(admin, discord.ui.Button, label="Creditar pessoas").callback(admin)
         modal = await self.choose_credit_profiles(admin, A)
         self.hub.member_roles = AsyncMock(return_value=set())
-        with self.assertRaisesRegex(CharacterError, "pelo menos R\\$ 0,01"):
-            await modal.callback(admin, {"valor": "0,01"})
         await modal.callback(admin, {"valor": "4,01"})
         accounts = self.store.state["economia"]["contas"]
         accounts[B]["saldo"] = MAX_BALANCE
@@ -512,9 +536,9 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         await modal.callback(retry, {"valor": "4,01"})
         await self.control(retry, discord.ui.Button, label="Confirmar").callback(retry)
         e = self.store.state["economia"]
-        self.assertEqual([e["contas"][key]["saldo"] for key in (A, B, SECOND)], [200201, 200200, 200000])
+        self.assertEqual([e["contas"][key]["saldo"] for key in (A, B, SECOND)], [200401, 200401, 200000])
         total, = e["creditosAdministrativos"].values()
-        self.assertEqual(total["valor"], 401)
+        self.assertEqual(total["valor"], 802)
         self.assertEqual(len(total["recibos"]), 2)
 
     async def test_staff_company_credit_selects_by_name_and_uses_company_balance(self):
