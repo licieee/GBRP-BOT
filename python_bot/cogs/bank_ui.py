@@ -3,7 +3,7 @@
 import discord
 
 from ..config import GUILD_ID
-from ..panel_ui import visual_money
+from ..panel_ui import utf16_length, visual_money
 from ..runtime_logging import interaction_failure
 from .rg import CharacterError
 
@@ -53,7 +53,7 @@ class BankCard(discord.ui.LayoutView):
 
     def add_text(self, content):
         content = visual_money(content)
-        self.character_count += len(content)
+        self.character_count += utf16_length(content)
         if self.character_count > 3800:
             raise ValueError("O cartão financeiro excede o limite de texto. Use paginação ou anexo.")
         self.container.add_item(discord.ui.TextDisplay(content))

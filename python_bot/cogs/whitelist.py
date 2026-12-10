@@ -63,13 +63,13 @@ def is_staff(interaction):
 
 def question(index):
     _, text, limit = QUESTIONS[index]
-    return embed_card(section="Whitelist", title=f"Pergunta {index + 1}/{len(QUESTIONS)}", description=text).set_footer(
+    return embed_card(section="Whitelist", title=f"Pergunta {index + 1}/{len(QUESTIONS)}", description=text, colour=0x5865F2).set_footer(
         text=f"Limite: {limit} caracteres • Digite cancelar para desistir"
     )
 
 
 def review_embed(user_id, answers, title="Novo pedido de whitelist"):
-    embed = embed_card(section="Whitelist", title=title)
+    embed = embed_card(section="Whitelist", title=title, colour=0x5865F2)
     embed.add_field(name="Discord", value=f"<@{user_id}>", inline=False)
     for index, (answer, (label, _, _)) in enumerate(zip(answers, QUESTIONS), start=1):
         embed.add_field(name=f"{index}. {label}", value=answer, inline=False)
@@ -115,7 +115,8 @@ class WhitelistView(LoggedView):
             "staff": [("aprovar", "Aprovar", discord.ButtonStyle.success), ("negar", "Negar", discord.ButtonStyle.danger)],
         }
         for action, label, style in options[kind]:
-            button = discord.ui.Button(label=label, style=style, custom_id=f"wl_{action}")
+            icon = {"iniciar": "📥", "enviar": "✅", "refazer": "🔄"}.get(action)
+            button = discord.ui.Button(label=label, style=style, emoji=icon, custom_id=f"wl_{action}")
             button.callback = self.callback(cog, action)
             self.add_item(button)
 
@@ -167,11 +168,16 @@ class Whitelist(commands.Cog):
         if not is_staff(interaction):
             return await respond(interaction, "Só a staff pode usar este recurso.")
         await interaction.response.defer(ephemeral=True)
-        embed = embed_card(section="Whitelist", title="🌲Whitelist Gramado Brasil Roleplay", description=(
-            "### 🎫 Entrada na cidade\nA whitelist libera o acesso ao servidor de RP.\n\n"
-            f"**Formulário** · {len(QUESTIONS)} perguntas enviadas por DM. Você tem **24 horas** para responder.\n"
-            "**Análise** · Depois do envio, aguarde o retorno da equipe em até **48 horas**.\n"
-            "**Acesso** · Quando o pedido for aprovado, o bot troca seu cargo para Verificado."
+        embed = embed_card(section="Whitelist", title="🌲Whitelist Gramado Brasil Roleplay", colour=0x5865F2,
+                           description="Antes de começar sua jornada em nossa cidade, você deverá passar pelo processo de seleção. "
+                                       "Queremos conhecer melhor você e sua experiência com roleplay.\n\n"
+                                       "Suas respostas serão analisadas pela equipe administrativa.")
+        embed.add_field(name="⚠️ Informações Importantes", inline=False, value=(
+            "・Responda todas as perguntas com atenção.\n"
+            "・Evite respostas sem sentido ou incompletas.\n"
+            f"・Responda às {len(QUESTIONS)} perguntas por DM em até **24 horas**.\n"
+            "・Aguarde a análise da equipe. Prazo de até **48 horas**.\n"
+            "・Após a aprovação, o bot atribui o cargo Verificado."
         ))
         files = []
         if banner:

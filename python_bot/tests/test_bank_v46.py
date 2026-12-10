@@ -209,6 +209,44 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.hub.public_card().is_persistent())
         self.assertTrue(self.hub.public_view().is_persistent())
 
+    async def test_original_pix_menu_and_statement_payload(self):
+        ctx = self.interaction()
+        await self.hub.pix_targets(ctx, A, self.number)
+        menu = self.view(ctx)
+        self.validate(menu)
+        rows = [row.children for row in menu.children[0].children if isinstance(row, discord.ui.ActionRow)]
+        self.assertEqual([[button.label for button in row] for row in rows],
+                         [["Transferir para pessoa", "Transferir para empresa"], ["Digitar chave PIX", "Voltar"]])
+        self.assertEqual(menu.to_components()[0]["accent_color"], 0x00569B)
+        recipient = self.interaction()
+        await rows[0][0].callback(recipient)
+        list_panel = self.view(recipient)
+        self.validate(list_panel)
+        selector = next(item for item in list_panel.walk_children() if isinstance(item, discord.ui.Select))
+        self.assertEqual([choice.value for choice in selector.options], [B])
+        statement = self.interaction()
+        await self.hub.personal_history(statement, A, self.number)
+        payload = statement.response.send_message.await_args.kwargs
+        self.validate(payload["view"])
+        self.assertIn(payload["file"].filename, str(payload["view"].to_components()))
+        payload["file"].close()
+
+    async def test_original_investment_sections_and_buttons(self):
+        for method, colour, headings in (
+            (self.hub.fixed, 0x0759A1, ("## 💰 Meu patrimônio", "## 📋 Produtos disponíveis", "## 💼 Minhas aplicações")),
+            (self.hub.investments, 0x0759A1, ("## 💼 Meu patrimônio", "## 🏦 Aplicações bancárias", "## 🪙 Criptomoedas")),
+        ):
+            with self.subTest(function=method.__name__):
+                i = self.interaction()
+                await method(i, A, self.number)
+                view = self.view(i)
+                self.validate(view)
+                self.assertEqual(view.to_components()[0]["accent_color"], colour)
+                text = [item.content.split("\n", 1)[0] for item in view.walk_children()
+                        if isinstance(item, discord.ui.TextDisplay)]
+                for heading in headings:
+                    self.assertTrue(any(line.startswith(heading) for line in text))
+
     async def test_ranking_paginates_and_keeps_the_viewers_position(self):
         accounts = self.store.state["economia"]["contas"]
         for index in range(12):

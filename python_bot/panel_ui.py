@@ -16,6 +16,10 @@ MARKDOWN_LITERAL = re.compile(r"(`+[^`]*`+|https?://[^\s>]+|\]\([^\n)]*\))")
 RULE = re.compile(r"^━{8,}[ \t]*$", re.MULTILINE)
 
 
+def utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
 def visual_money(text):
     def format_value(match):
         opening, amount, closing = match.groups()
@@ -120,7 +124,7 @@ def panel_payload(card, controls=None, *, files=(), notice=None):
         view = panel_layout(card, controls, files=files, notice=notice)
     except ValueError:
         view = panel_layout(card, controls, files=files, notice=notice, compact=True)
-    if view.content_length() > 3900:
+    if sum(utf16_length(item.content) for item in view.walk_children() if isinstance(item, discord.ui.TextDisplay)) > 3900:
         text = "\n\n".join([card.title or "", card.description or "",
                                *(f"{field.name}\n{field.value}" for field in card.fields)])
         files.append(discord.File(BytesIO(text.encode("utf-8")), "detalhes-do-painel.txt"))

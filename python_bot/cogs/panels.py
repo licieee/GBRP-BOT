@@ -28,20 +28,26 @@ def admin_level(interaction):
 
 def dashboard(state):
     card = embed_card(section="Administração", title="⚙️ Gramado Brasil Roleplay — Painel Administrativo", colour=0x166534,
-                      description="Acompanhe as filas da equipe e o estado do servidor.")
+                      description="Use os botões para acompanhar e gerenciar o servidor.\n"
+                                  "**Acesso restrito aos cargos administrativos autorizados.**")
     notices = state.get("sessaoTeste", {}).get("avisos", {})
     status = {"online": "🟢 Online", "offline": "🔴 Offline"}.get(
         notices.get("sessao", {}).get("tipo"), "⚪ Sem estado"
     )
     ballot = "Aberta" if notices.get("votacao", {}).get("tipo") == "votacao" else "Fechada"
-    card.add_field(name="📡 Operação do servidor", value=f"{status} · votação **{ballot}**", inline=False)
-    card.add_field(name="📥 Fila de análise", value=(
-        f"**{len(state.get('pendentes', {}))}** pedidos de whitelist · **{len(state.get('rg_pendentes', {}))}** solicitações de RG"
-    ), inline=False)
-    card.add_field(name="📚 Registros da cidade", value=(
-        f"**{len(state.get('rgs', {}))}** RGs · **{len(state.get('policial', {}).get('registros', {}))}** registros policiais\n"
-        f"**{len(state.get('disciplina', {}).get('registros', {}))}** registros disciplinares · **{len(state.get('falhas', []))}** falhas registradas"
-    ), inline=False)
+    current = sum(record.get("estado") == "ativa" and not record.get("revogada") and not record.get("arquivada")
+                  for record in state.get("disciplina", {}).get("registros", {}).values())
+    legacy = sum(len(rows) for rows in state.get("punicoes", {}).values() if isinstance(rows, list))
+    for label, value in (
+        ("📥 Whitelist pendentes", len(state.get("pendentes", {}))),
+        ("🪪 RG pendentes", len(state.get("rg_pendentes", {}))),
+        ("✅ RG aprovados", sum(row.get("status", "aprovado") == "aprovado" for row in state.get("rgs", {}).values())),
+        ("🚔 Registros policiais", len(state.get("policial", {}).get("registros", {}))),
+        ("⚠️ Disciplina (novos / legados)", f"{current} / {legacy}"),
+        ("📡 SSU", status), ("🗳️ Votação", ballot),
+        ("🛠️ Falhas registradas", len(state.get("falhas", []))),
+    ):
+        card.add_field(name=label, value=str(value), inline=True)
     return card.set_footer(text="Dados sob demanda • Botões protegidos por cargo")
 
 

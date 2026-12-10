@@ -533,10 +533,11 @@ class Economy(commands.Cog):
         rows, page, last = paginate(warrants, page, 12)
         card = self.hub.card(interaction, "Registro policial", "🔎 Inteligência financeira",
                             f"**Mandados vigentes para sua corporação** `{len(warrants)}`\n"
-                            f"Selecione uma autorização para consultar o período concedido.\n-# Página {page+1}/{last+1}", roles=roles)
+                            f"Selecione uma autorização para consultar o período concedido.\n-# Página {page+1}/{last+1}", roles=roles, colour=0x0759A1)
 
-        async def report(i, code):
-            await i.response.defer(thinking=True, ephemeral=True)
+        async def report(i, code, index=0):
+            if not i.response.is_done():
+                await i.response.defer(thinking=True, ephemeral=True)
             current = economy(await self.store.read())
             row = current["autorizacoesBancarias"].get(code)
             if not authorization_allows(i, row):
@@ -544,9 +545,18 @@ class Economy(commands.Cog):
             if row.get("conta") and str(current["contas"].get(str(row["alvo"]), {}).get("numero")) != str(row["conta"]):
                 return await notice(i, "Conta indisponível", "A conta original deste mandado foi encerrada.")
             records = statement_rows(current, row)
-            result = self.hub.card(i, "Registro policial", "📜 Extrato autorizado",
-                                   f"{len(records)} movimentações no período autorizado.", protocol=row["numero"], roles={PC, PF})
-            result.button("Voltar", lambda j: self.police_panel(j, page, back=back), emoji="↩️")
+            entries, index, end = paginate(list(reversed(records)), index, 8)
+            lines = [f"**{display_time(entry.get('em'))} • {text_value(entry.get('tipo') or 'Lançamento', 60)}**\n"
+                     f"`{funds(entry.get('valor') or 0)}` • Registro `{entry.get('id') or '—'}`"
+                     for entry in entries]
+            result = self.hub.card(i, "Registro policial", "Banrisul RP | Extrato protegido",
+                                   f"**Mandado judicial:** {text_value(row['numero'])}\n"
+                                   f"**Período autorizado:** {text_value(row.get('periodoTexto') or '—')}\n"
+                                   f"**Acesso até:** {display_time(row.get('ate'))}\n"
+                                   f"**Página:** {index + 1}/{end + 1} • {len(records)} registro(s)\n\n"
+                                   + ("\n\n".join(lines) or "Nenhum lançamento encontrado no período autorizado."),
+                                   roles={PC, PF}, colour=0x0759A1)
+            navigation(result, lambda j, p: report(j, code, p), lambda j: self.police_panel(j, page, back=back), index, end)
             await present(i, result, file=statement_file(records, "extrato-judicial.txt"))
             await self.audit(i, "Consulta de extrato judicial", f"Mandado `{text_value(row['id'])}`")
 

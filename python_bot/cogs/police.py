@@ -33,7 +33,7 @@ CATEGORIES = {
     "multas": ("💵 Multas", {"multa"}),
     "mandados": ("🚨 Mandados e procurados", {"mandado", "procurado"}),
 }
-ACTION_TITLES = {"edit": "Editar registro", "delete": "Excluir registro", "sync": "Sincronizar publicação"}
+ACTION_TITLES = {"integral": "🚓 Consulta policial • Histórico integral", "edit": "Editar registro", "delete": "Excluir registro", "sync": "Sincronizar publicação"}
 PERSON_ACTIONS = (
     ("consult", "Consultar histórico", "🔎"), ("register", "Registrar ocorrência", "📝"),
     ("edit", "Editar registro", "✏️"), ("delete", "Excluir registro", "🗄️"),
@@ -378,7 +378,8 @@ class Police(commands.Cog):
             reports += f"\n-# Mais {len(docs) - 5} documento(s) na consulta completa."
         card = session.card(i, "🚔 Sistema de Inteligência Policial", (
             f"**Nome** {text_value(rg.get('nome') or 'Cidadão', 100)}\n**Titular** <@{member}> • Personagem {slot}\n"
-            f"**RG** `{number}`\n**Situação** "
+            f"**RG:** `{number}` • **CPF do personagem:** `{rg.get('cpf') or 'RG antigo'}`\n"
+            f"**Total de registros deste personagem:** {len(rows)}\n**Situação** "
             f"{str(active_warrants) + ' registro(s) de mandado ou procurado ativo(s)' if active_warrants else 'Sem mandados ou procurados ativos'}\n\n"
             f"## Registros policiais\nBoletins de ocorrência `{count['bo']}` • Antecedentes `{count['antecedente']}`\n"
             f"Multas pendentes `{fines}` • Prisões registradas `{count['prisao']}`\n\n"
@@ -391,7 +392,9 @@ class Police(commands.Cog):
         for action, label, icon in (("ocorrencias", "Ocorrências", "📋"), ("antecedentes", "Antecedentes", "⚖️"),
                                      ("multas", "Multas", "💵"), ("mandados", "Mandados", "🚨")):
             card.button(label, lambda j, a=action: self.record_list(j, session, key, number, a, 0, refresh), emoji=icon)
+        card.new_row()
         card.button("Documentos", lambda j: self.documents(j, session, key, number, 0, refresh), emoji="🪪")
+        card.button("Histórico integral", lambda j: self.record_list(j, session, key, number, "integral", 0, refresh), emoji="📜")
         card.button("Atualizar", refresh, emoji="🔄")
         if switch:
             card.button("Trocar personagem", switch, emoji="👥")
