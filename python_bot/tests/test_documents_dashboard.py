@@ -10,7 +10,7 @@ from python_bot.cogs.documents import INSTITUTIONS, Documents, register_function
 from python_bot.cogs.economy import PF
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.rg_photo import slot_key
-from python_bot.config import FUNCTIONAL_CHANNEL_ID, GUILD_ID, HIGH_COMMAND_ROLE, STAFF_ROLES
+from python_bot.config import DOCUMENT_PANEL_CHANNEL_ID, FUNCTIONAL_CHANNEL_ID, GUILD_ID, HIGH_COMMAND_ROLE, STAFF_ROLES
 from python_bot.panel_ui import panel_layout
 from python_bot.tests.test_cogs import MemoryStore
 
@@ -28,7 +28,7 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(id=GUILD_ID, fetch_member=AsyncMock(return_value=SimpleNamespace(bot=False, roles=self.roles)))
         self.audit = AsyncMock()
         self.channel = Mock(spec=discord.TextChannel)
-        self.channel.id = FUNCTIONAL_CHANNEL_ID
+        self.channel.id = DOCUMENT_PANEL_CHANNEL_ID
         self.channel.guild = self.guild
         self.message = SimpleNamespace(id=345, channel=self.channel, pinned=False, flags=discord.MessageFlags(components_v2=True),
                                        jump_url="https://discord.com/channels/1/2/345", edit=AsyncMock(), pin=AsyncMock())
@@ -40,7 +40,7 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     def interaction(self, *role_ids, user=OPERATOR, source=None, guild_id=GUILD_ID):
         return SimpleNamespace(
-            guild=self.guild, guild_id=guild_id, channel_id=source.channel.id if source else FUNCTIONAL_CHANNEL_ID,
+            guild=self.guild, guild_id=guild_id, channel_id=source.channel.id if source else DOCUMENT_PANEL_CHANNEL_ID,
             user=SimpleNamespace(id=user, roles=[SimpleNamespace(id=r) for r in role_ids]),
             response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock(),
                                      defer=AsyncMock(), is_done=lambda: False),
@@ -68,9 +68,37 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
         self.message.edit.assert_awaited_once()
         actor.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
 
+    async def test_previous_panel_is_retired_after_replacement_is_saved(self):
+        old_channel = Mock(spec=discord.TextChannel)
+        old_channel.id, old_channel.guild = FUNCTIONAL_CHANNEL_ID, self.guild
+        old_layout = panel_layout(dashboard_card(), self.cog.panel)
+        old = SimpleNamespace(id=888, author=self.bot.user, channel=old_channel, pinned=True,
+                              flags=discord.MessageFlags(components_v2=True),
+                              components=[discord.components.Container(old_layout.to_components()[0], None)],
+                              edit=AsyncMock(), unpin=AsyncMock())
+        old_channel.fetch_message = AsyncMock(return_value=old)
+        self.bot.fetch_channel.side_effect = lambda code: self.channel if code == self.channel.id else old_channel
+        self.store.state[PANEL_STATE] = {"canal": str(old_channel.id), "mensagem": str(old.id), "tentativa": True}
+
+        async def verify_redirect(**kwargs):
+            self.assertEqual(self.store.state[PANEL_STATE]["destino"], str(DOCUMENT_PANEL_CHANNEL_ID))
+            self.assertIn(f"<#{DOCUMENT_PANEL_CHANNEL_ID}>", str(kwargs["view"].to_components()))
+            self.assertFalse(any(isinstance(part, discord.ui.Button) for part in kwargs["view"].walk_children()))
+
+        old.edit.side_effect = verify_redirect
+        await self.cog.on_ready()
+        self.channel.send.assert_awaited_once()
+        old.unpin.assert_awaited_once()
+        old.edit.assert_awaited_once()
+        self.assertFalse(await self.cog.panel.interaction_check(self.interaction(HIGH_COMMAND_ROLE, source=old)))
+        self.assertTrue(await self.cog.panel.interaction_check(self.interaction(HIGH_COMMAND_ROLE, source=self.message)))
+        await self.cog.on_ready()
+        self.channel.send.assert_awaited_once()
+
     async def test_forum_creates_one_pinned_topic_and_refreshes_its_starter(self):
         forum, thread = Mock(spec=discord.ForumChannel), Mock(spec=discord.Thread)
-        forum.id, forum.guild = FUNCTIONAL_CHANNEL_ID, self.guild
+        forum.id, forum.guild = DOCUMENT_PANEL_CHANNEL_ID, self.guild
+        forum.flags = SimpleNamespace(require_tag=False)
         thread.id, thread.parent_id, thread.archived = 543, forum.id, False
         thread.flags = SimpleNamespace(pinned=False)
         thread.edit, thread.fetch_message = AsyncMock(), AsyncMock(return_value=self.message)
@@ -86,7 +114,7 @@ class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recovers_the_message_when_discord_sent_it_before_database_commit(self):
         await self.cog.on_ready()
-        self.store.state[PANEL_STATE] = {"tentativa": True}
+        self.store.state[PANEL_STATE] = {"tentativaDestino": str(DOCUMENT_PANEL_CHANNEL_ID)}
         view = panel_layout(dashboard_card(), self.cog.panel)
         self.message.author = self.bot.user
         self.message.components = [discord.components.Container(view.to_components()[0], None)]

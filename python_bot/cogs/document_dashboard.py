@@ -4,7 +4,7 @@ import asyncio
 
 import discord
 
-from ..config import FUNCTIONAL_CHANNEL_ID, GUILD_ID, HIGH_COMMAND_ROLE
+from ..config import DOCUMENT_PANEL_CHANNEL_ID, FUNCTIONAL_CHANNEL_ID, GUILD_ID, HIGH_COMMAND_ROLE, PERMIT_FORUM_ID
 from ..panel_ui import NO_MENTIONS, legacy_panel_fields, panel_layout, send_panel
 from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
@@ -18,9 +18,10 @@ PANEL_FOOTER = "Gramado Brasil Roleplay • Alto Comando • Central de document
 DENIED = "A Central de Documentos é exclusiva do Alto Comando."
 
 GUIDE = (
-    ("📋 Emitir porte", "Selecione o membro e o personagem. Informe a validade em dias e a fundamentação RP."),
+    ("📋 Emitir porte", "Selecione o membro e o personagem. Informe a validade em dias e a fundamentação RP. "
+                       f"O registro é sincronizado com <#{PERMIT_FORUM_ID}>."),
     ("🪪 Emitir funcional", "Selecione o membro, a instituição indicada pelos cargos do Discord e o RG aprovado. "
-                           "Justifique a emissão. O bot sincroniza o documento com o canal de funcionais."),
+                           f"Justifique a emissão. O bot sincroniza o documento com <#{FUNCTIONAL_CHANNEL_ID}>."),
     ("🗂️ Cadastrar", "Vincule um personagem à instituição do membro. Depois, use Emitir funcional para concluir pelo painel."),
     ("⚙️ Gerenciar documentos", "Selecione o membro e o documento. Escolha uma ação disponível e informe a justificativa."),
     ("📑 Consultar cadastros", "Selecione o membro para consultar os documentos e a situação de cada personagem."),
@@ -30,6 +31,20 @@ GUIDE = (
 
 def document_access(interaction):
     return in_roles(interaction, {HIGH_COMMAND_ROLE})
+
+
+def forum_post_options(channel, *keywords):
+    if not channel.flags.require_tag:
+        return {}
+    tags = channel.available_tags
+    if channel.guild.me is not None and channel.permissions_for(channel.guild.me).manage_threads:
+        eligible_tags = tags
+    else:
+        eligible_tags = [tag for tag in tags if not tag.moderated]
+    if not eligible_tags:
+        raise CharacterError("O fórum exige uma etiqueta disponível para o bot publicar.")
+    tag = next((item for item in eligible_tags if any(word in item.name.casefold() for word in keywords)), eligible_tags[0])
+    return {"applied_tags": [tag]}
 
 
 def dashboard_card(*, instructions=False):
@@ -68,7 +83,7 @@ class DocumentsPanel(LoggedView):
         record = (await self.cog.store.read()).get(PANEL_STATE, {})
         if (not interaction.message or str(interaction.message.id) != record.get("mensagem")
                 or str(interaction.channel_id) != record.get("canal")):
-            await respond(interaction, "Use a Central de Documentos atual no canal de funcionais.")
+            await respond(interaction, f"Use a Central de Documentos atual em <#{DOCUMENT_PANEL_CHANNEL_ID}>.")
             return False
         return True
 
@@ -107,13 +122,16 @@ class DocumentsPanel(LoggedView):
         async with self.publish_lock:
             bot, store = self.cog.bot, self.cog.store
             record = (await store.read()).get(PANEL_STATE, {})
-            if initial and record.get("mensagem"):
+            target = str(DOCUMENT_PANEL_CHANNEL_ID)
+            at_destination = record.get("destino", record.get("canal")) == target
+            if initial and record.get("mensagem") and at_destination:
+                await self.retire_previous(record.get("anterior"))
                 return None
-            destination = await bot.fetch_channel(FUNCTIONAL_CHANNEL_ID)
+            destination = await bot.fetch_channel(DOCUMENT_PANEL_CHANNEL_ID)
             if not isinstance(destination, (discord.TextChannel, discord.ForumChannel, discord.Thread)) or destination.guild.id != GUILD_ID:
-                raise CharacterError("O canal configurado para funcionais está indisponível.")
+                raise CharacterError("O canal configurado para a Central de Documentos está indisponível.")
             message = None
-            if record.get("mensagem"):
+            if record.get("mensagem") and at_destination:
                 try:
                     channel = destination if str(destination.id) == record["canal"] else await bot.fetch_channel(int(record["canal"]))
                     if channel.id == destination.id or (
@@ -122,13 +140,14 @@ class DocumentsPanel(LoggedView):
                         message = await channel.fetch_message(int(record["mensagem"]))
                 except discord.NotFound:
                     pass
-            if message is None and record.get("tentativa"):
+            if message is None and (record.get("tentativaDestino") == target or at_destination and record.get("tentativa")):
                 message = await self.recover(destination)
             view = panel_layout(dashboard_card(), self)
             if message is None:
-                await store.update(lambda state: state.setdefault(PANEL_STATE, {}).update(tentativa=True))
+                await store.update(lambda state: state.setdefault(PANEL_STATE, {}).update(tentativaDestino=target))
                 if isinstance(destination, discord.ForumChannel):
-                    post = await destination.create_thread(name=PANEL_THREAD, view=view, allowed_mentions=NO_MENTIONS)
+                    post = await destination.create_thread(name=PANEL_THREAD, view=view, allowed_mentions=NO_MENTIONS,
+                                                           **forum_post_options(destination, "painel", "documento"))
                     message = post.message
                 else:
                     message = await destination.send(view=view, allowed_mentions=NO_MENTIONS)
@@ -136,27 +155,60 @@ class DocumentsPanel(LoggedView):
                 if isinstance(message.channel, discord.Thread) and message.channel.archived:
                     await message.channel.edit(archived=False)
                 await message.edit(view=view, allowed_mentions=NO_MENTIONS, **legacy_panel_fields(message))
-            await store.update(lambda state: state.setdefault(PANEL_STATE, {}).update(
-                tentativa=True, canal=str(message.channel.id), mensagem=str(message.id),
-            ))
+            def remember(state):
+                saved = state.setdefault(PANEL_STATE, {})
+                if record.get("mensagem") and not at_destination:
+                    saved["anterior"] = {key: record[key] for key in ("canal", "mensagem")}
+                saved.update(tentativa=True, destino=target, canal=str(message.channel.id), mensagem=str(message.id))
+                return saved.get("anterior")
+
+            previous = await store.update(remember)
             await self.pin(message, destination)
+            await self.retire_previous(previous)
             LOG.info("[DOCUMENTOS] Painel institucional disponível | canal=%s | mensagem=%s", message.channel.id, message.id)
             return message
 
+    def matches(self, message):
+        return message.author.id == self.cog.bot.user.id and any(
+            isinstance(item, discord.components.Container) and any(
+                isinstance(part, discord.components.TextDisplay) and part.content == f"-# {PANEL_FOOTER}"
+                for part in item.children
+            ) for item in message.components
+        )
+
+    async def retire_previous(self, previous):
+        if not previous:
+            return
+        bot, store = self.cog.bot, self.cog.store
+        try:
+            channel = await bot.fetch_channel(int(previous["canal"]))
+            old = await channel.fetch_message(int(previous["mensagem"]))
+            if self.matches(old):
+                message = embed_card(section="Registro institucional", title="Central de Documentos transferida",
+                                     colour=0x1F3A70, description=f"Acesse o painel atual em <#{DOCUMENT_PANEL_CHANNEL_ID}>.")
+                archived = isinstance(channel, discord.Thread) and channel.archived
+                if archived:
+                    await channel.edit(archived=False)
+                try:
+                    if isinstance(channel, discord.Thread) and old.id == channel.id and channel.flags.pinned:
+                        await channel.edit(pinned=False)
+                    elif old.pinned:
+                        await old.unpin(reason="Central de Documentos transferida")
+                    await old.edit(view=panel_layout(message), allowed_mentions=NO_MENTIONS, **legacy_panel_fields(old))
+                finally:
+                    if archived:
+                        await channel.edit(archived=True)
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            LOG.exception("[DOCUMENTOS] Não foi possível desativar o painel anterior.")
+            return
+        await store.update(lambda state: state[PANEL_STATE].pop("anterior", None))
+
     async def recover(self, destination):
-        bot = self.cog.bot
-
-        def matches(message):
-            return message.author.id == bot.user.id and any(
-                isinstance(item, discord.components.Container) and any(
-                    isinstance(part, discord.components.TextDisplay) and part.content == f"-# {PANEL_FOOTER}"
-                    for part in item.children
-                ) for item in message.components
-            )
-
         if not isinstance(destination, discord.ForumChannel):
             async for message in destination.history(limit=None):
-                if matches(message):
+                if self.matches(message):
                     return message
             return None
 
@@ -166,7 +218,7 @@ class DocumentsPanel(LoggedView):
                     message = await thread.fetch_message(thread.id)
                 except discord.NotFound:
                     return None
-                if matches(message):
+                if self.matches(message):
                     return message
             return None
 
