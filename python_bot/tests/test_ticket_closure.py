@@ -7,8 +7,8 @@ import discord
 
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.tickets import (
-    CLOSE_DELAY_MS, DEVELOPER_ID, FOUNDER_ROLE, TicketDashboard, Tickets,
-    can_manage_panel, closure_runs_at, schedule_closure, scheduled_closures,
+    CLOSE_DELAY_MS, DEVELOPER_ID, FOUNDER_ROLE, RATINGS, TicketDashboard, TicketReviewButton, Tickets,
+    can_manage_panel, closure_runs_at, get_ticket, pending_reviews, save_review, schedule_closure, scheduled_closures,
 )
 from python_bot.config import GUILD_ID
 from python_bot.presentation import embed_card
@@ -87,6 +87,8 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["state"], "closed")
         self.assertEqual(saved["deletedAt"], 5100)
         self.assertEqual(saved["closedBy"], str(STAFF))
+        self.assertEqual(saved["reviewHandler"], str(STAFF))
+        self.assertEqual(saved["review"], {"invite": "pending"})
         self.assertFalse(scheduled_closures(self.state))
 
     async def test_only_founders_or_dev_can_close_from_panel(self):
@@ -132,3 +134,76 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
         view.page = 2
         view.update_controls()
         self.assertEqual([item.value for item in view.selector.options], ["51", "52"])
+
+    async def test_review_invite_and_result_survive_restart_and_keep_the_claiming_staff(self):
+        handler = 333333333333333333
+        get_ticket(self.state, "42")["handler"] = str(handler)
+        row = schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        await self.cog.complete_closure(row)
+        saved = get_ticket(self.state, "42")
+        self.assertEqual(saved["reviewHandler"], str(handler))
+        self.assertTrue(self.cog.reviews_changed.is_set())
+
+        async def no_history(**kwargs):
+            for message in ():
+                yield message
+
+        dm = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=940)))
+        ratings = SimpleNamespace(history=no_history, send=AsyncMock(return_value=SimpleNamespace(id=950)))
+        owner = SimpleNamespace(dm_channel=dm)
+        bot = SimpleNamespace(get_user=lambda user_id: owner if user_id == OWNER else None)
+        restarted = Tickets(bot, self.cog.store)
+        restarted.channel = AsyncMock(return_value=ratings)
+        await restarted.process_reviews()
+        view = dm.send.await_args.kwargs["view"]
+        self.assertTrue(view.is_persistent())
+        self.assertEqual([button.item.custom_id for button in view.children],
+                         [f"t42:rate:42:{stars}" for stars in range(1, 6)])
+        self.assertIn(f"<@{handler}>", dm.send.await_args.kwargs["embed"].fields[0].value)
+        self.assertEqual(saved["review"]["inviteMessage"], "940")
+
+        wrong = ctx(STAFF, guild=None)
+        wrong.client = SimpleNamespace(get_cog=lambda _: restarted)
+        await TicketReviewButton("42", 4).callback(wrong)
+        wrong.response.send_modal.assert_not_awaited()
+        wrong.response.send_message.assert_awaited_once_with(
+            "Somente quem abriu o ticket pode avaliar o atendimento.", ephemeral=True,
+        )
+
+        interaction = ctx(OWNER, guild=None)
+        interaction.client = wrong.client
+        await TicketReviewButton("42", 4).callback(interaction)
+        form = interaction.response.send_modal.await_args.args[0]
+        with self.assertRaisesRegex(CharacterError, "motivo"):
+            await form.callback(interaction, {"motivo": "   "})
+        await form.callback(interaction, {"motivo": " Orientação clara. "})
+        with self.assertRaisesRegex(CharacterError, "já foi registrada"):
+            await form.callback(interaction, {"motivo": "Outra nota"})
+        self.assertEqual(saved["review"]["reason"], "Orientação clara.")
+        self.assertEqual(saved["review"]["stars"], 4)
+        self.assertEqual(saved["reviewHandler"], str(handler))
+
+        await restarted.process_reviews()
+        await restarted.process_reviews()
+        restarted.channel.assert_awaited_once_with(RATINGS)
+        ratings.send.assert_awaited_once()
+        card = ratings.send.await_args.kwargs["embed"]
+        self.assertEqual([field.value for field in card.fields],
+                         [f"<@{handler}>", "⭐⭐⭐⭐ **4/5**", "Orientação clara."])
+        self.assertEqual(saved["review"]["message"], "950")
+
+    async def test_closed_dms_are_logged_without_blocking_ticket_closure(self):
+        row = schedule_closure(self.state, "42", STAFF, "Encerrado", 100)
+        await self.cog.complete_closure(row)
+        owner = SimpleNamespace(dm_channel=None, create_dm=AsyncMock(
+            side_effect=discord.Forbidden(Mock(status=403), "Cannot send messages to this user"),
+        ))
+        self.cog.bot = SimpleNamespace(get_user=lambda _: owner)
+        with self.assertLogs("GBRP", level="WARNING"):
+            await self.cog.process_reviews()
+        saved = get_ticket(self.state, "42")
+        self.assertEqual(saved["state"], "closed")
+        self.assertEqual(saved["review"]["invite"], "undeliverable")
+        self.assertFalse(list(pending_reviews(self.state, saved["closedAt"])))
+        with self.assertRaisesRegex(CharacterError, "1 a 5"):
+            save_review(self.state, "42", OWNER, 6, "Nota fora da escala")

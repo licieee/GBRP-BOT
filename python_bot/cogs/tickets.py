@@ -4,13 +4,14 @@ import re
 import unicodedata
 from contextlib import suppress
 from datetime import datetime, timezone
+from itertools import islice
 from uuid import uuid4
 
 import discord
 from discord.ext import commands
 
 from ..config import DEVELOPER_ID, GUILD_ID
-from ..presentation import ACCENTS, display_time, embed_card
+from ..presentation import ACCENTS, COMMUNITY, display_time, embed_card
 from ..runtime_logging import LOG, LoggedView
 from .discipline import DISCIPLINE_ROLES
 from .economy import Form, in_roles
@@ -25,6 +26,7 @@ TICKET_STAFF = DISCIPLINE_ROLES | SUPPORT_ROLES | {FOUNDER_ROLE}
 CLOSE_DELAY_MS = 5_000
 CLOSE_RETRY_MS = 30_000
 CLOSE_JOB_BATCH = 10
+REVIEW_RETRY_MS = 60_000
 CHANNEL_CHECK_DELAYS = (0, 0.5, 1)
 ACTIVE_TICKET_STATES = {"creating", "open", "closing"}
 CATEGORIES = {"denuncia": "🚨 Denúncias", "apelacao": "⚖️ Apelações", "tecnico": "🔧 Suporte técnico", "outros": "📋 Outros assuntos"}
@@ -87,6 +89,58 @@ def schedule_closure(state, ticket_id, author, reason, now, *, from_panel=False)
 
 def protocol(row):
     return f"GBRP-{int(row['id']):04}"
+
+
+def staff_review(state, ticket_id, reviewer):
+    row = get_ticket(state, ticket_id)
+    if str(row.get("owner")) != str(reviewer):
+        raise CharacterError("Somente quem abriu o ticket pode avaliar o atendimento.")
+    if row["state"] != "closed" or not row.get("review") or not row.get("reviewHandler"):
+        raise CharacterError("A avaliação deste atendimento está indisponível.")
+    if "stars" in row["review"]:
+        raise CharacterError("Sua avaliação já foi registrada.")
+    return row
+
+
+def save_review(state, ticket_id, reviewer, stars, reason):
+    row = staff_review(state, ticket_id, reviewer)
+    reason = reason.strip()
+    if not 1 <= stars <= 5 or not 1 <= len(reason) <= 1000:
+        raise CharacterError("Selecione de 1 a 5 estrelas e informe o motivo.")
+    row["review"].update(stars=stars, reason=reason, submittedAt=timestamp(), retryAt=0)
+    return row
+
+
+def pending_reviews(state, now):
+    for row in tickets(state)["items"].values():
+        review = row.get("review")
+        if row["state"] != "closed" or not review or review.get("retryAt", 0) > now:
+            continue
+        if "stars" in review:
+            if not review.get("message"):
+                yield row, "result"
+        elif review.get("invite") == "pending":
+            yield row, "invite"
+
+
+def review_card(row, *, result=False):
+    card = embed_card(
+        section="Central de atendimento", protocol=protocol(row),
+        title="⭐ Avaliação registrada" if result else "⭐ Como foi seu atendimento?",
+        description=("O solicitante enviou uma avaliação para este atendimento." if result else
+                     "Seu ticket foi encerrado. Escolha de **1 a 5 estrelas** e conte o motivo da sua nota. "
+                     "Sua resposta será registrada no canal de avaliações da equipe."),
+        colour=ACCENTS["success"] if result else ACCENTS["warning"],
+    )
+    card.add_field(name="🛡️ Atendente avaliado", value=f"<@{row['reviewHandler']}>")
+    if result:
+        review = row["review"]
+        stars = review["stars"]
+        card.add_field(name="Nota", value=f"{'⭐' * stars} **{stars}/5**")
+        card.add_field(name="📋 Motivo do feedback", value=review["reason"], inline=False)
+    else:
+        card.add_field(name="Escala", value="1 estrela para ruim · 5 estrelas para excelente")
+    return card.set_footer(text=f"{COMMUNITY} • Avaliação {protocol(row)}")
 
 
 def channel_name(kind, user_name, fallback):
@@ -205,6 +259,32 @@ class TicketButton(
             await respond(interaction, str(error))
 
 
+class TicketReviewButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"t42:rate:(?P<ticket>[0-9]+):(?P<stars>[1-5])",
+):
+    def __init__(self, ticket_id, stars):
+        self.ticket_id, self.stars = ticket_id, stars
+        super().__init__(discord.ui.Button(
+            custom_id=f"t42:rate:{ticket_id}:{stars}", emoji="⭐",
+            label=f"{stars} estrela" if stars == 1 else f"{stars} estrelas",
+            style=discord.ButtonStyle.secondary,
+        ))
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["ticket"], int(match["stars"]))
+
+    async def callback(self, interaction):
+        cog = interaction.client.get_cog("Tickets")
+        if not cog:
+            return await respond(interaction, "Central de tickets indisponível.")
+        try:
+            await cog.review_form(interaction, self.ticket_id, self.stars)
+        except CharacterError as error:
+            await respond(interaction, str(error))
+
+
 class Tickets(commands.Cog):
     def __init__(self, bot, store):
         self.bot, self.store = bot, store
@@ -212,17 +292,22 @@ class Tickets(commands.Cog):
         self.lock = asyncio.Lock()
         self.closure_changed = asyncio.Event()
         self.closing_worker = None
+        self.reviews_changed = asyncio.Event()
+        self.review_worker = None
 
     async def cog_load(self):
         self.bot.add_view(self.panel_view)
-        self.bot.add_dynamic_items(TicketButton)
+        self.bot.add_dynamic_items(TicketButton, TicketReviewButton)
         self.closing_worker = asyncio.create_task(self.run_closures(), name="gbrp-ticket-closures")
+        self.review_worker = asyncio.create_task(self.run_reviews(), name="gbrp-ticket-reviews")
 
     def cog_unload(self):
         if self.closing_worker is not None:
             self.closing_worker.cancel()
+        if self.review_worker is not None:
+            self.review_worker.cancel()
         self.panel_view.stop()
-        self.bot.remove_dynamic_items(TicketButton)
+        self.bot.remove_dynamic_items(TicketButton, TicketReviewButton)
 
     def controls(self, row):
         view = LoggedView(timeout=None)
@@ -477,12 +562,98 @@ class Tickets(commands.Cog):
             if current["state"] not in {"open", "closing"}:
                 return
             author = current.get("closeRequestedBy")
+            review_pending = current["state"] == "closing" and bool(author)
             now = timestamp()
             current.update(state="closed", closedAt=now, deletedAt=now, closedBy=author,
                            reviewHandler=current.get("handler") or author, closeRetryAt=0)
             if channel_missing:
                 current["closeChannelMissing"] = True
-        await self.store.update(close)
+            if review_pending:
+                current.setdefault("review", {"invite": "pending"})
+            return review_pending
+        if await self.store.update(close):
+            self.reviews_changed.set()
+
+    async def review_form(self, interaction, ticket_id, stars):
+        if interaction.guild_id is not None:
+            raise CharacterError("Use o convite que o bot enviou por mensagem direta.")
+        row = staff_review(await self.store.read(), ticket_id, interaction.user.id)
+
+        async def submit(i, fields):
+            if i.guild_id is not None:
+                raise CharacterError("A avaliação deve ser enviada pela mensagem direta do bot.")
+            reviewed = await self.store.update(lambda state: save_review(
+                state, ticket_id, i.user.id, stars, fields["motivo"],
+            ))
+            self.reviews_changed.set()
+            LOG.info("[TICKETS] Avaliação registrada | ticket=%s | atendente=%s | estrelas=%s",
+                     protocol(reviewed), reviewed["reviewHandler"], stars)
+            await respond(i, f"Obrigado! Sua avaliação de **{stars}/5** foi registrada para `{protocol(reviewed)}`.")
+
+        await interaction.response.send_modal(Form(
+            f"{protocol(row)} · {stars}/5 estrelas", (("motivo", "Por que você deu essa nota?", 1000, 1),), submit,
+        ))
+
+    async def send_review_notice(self, row, kind):
+        result = kind == "result"
+        try:
+            if result:
+                channel = await self.channel(RATINGS)
+            else:
+                user_id = int(row["owner"])
+                owner = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+                channel = owner.dm_channel or await owner.create_dm()
+            card = review_card(row, result=result)
+            start = row["review"]["submittedAt"] if result else row["closedAt"]
+            after = datetime.fromtimestamp((start - 5000) / 1000, timezone.utc)
+            # Reuse a notification sent before an interrupted database write.
+            async for message in channel.history(limit=50, after=after):
+                if message.author.id == self.bot.user.id and any(
+                    embed.footer.text == card.footer.text for embed in message.embeds
+                ):
+                    break
+            else:
+                view = None
+                if not result:
+                    view = LoggedView(timeout=None)
+                    for stars in range(1, 6):
+                        view.add_item(TicketReviewButton(row["id"], stars))
+                message = await channel.send(
+                    embed=card, view=view, allowed_mentions=discord.AllowedMentions.none(),
+                    nonce=f"rt:{kind}:{row['id']}",
+                )
+        except (discord.Forbidden, discord.NotFound):
+            if result:
+                raise
+            await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(
+                invite="undeliverable",
+            ))
+            LOG.warning("[TICKETS] DM de avaliação indisponível | ticket=%s", protocol(row))
+            return
+        fields = {"message": str(message.id)} if result else {"invite": "sent", "inviteMessage": str(message.id)}
+        await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(fields))
+
+    async def process_reviews(self):
+        entries = pending_reviews(await self.store.read(), timestamp())
+        for row, kind in islice(entries, CLOSE_JOB_BATCH):
+            try:
+                await self.send_review_notice(row, kind)
+            except Exception:
+                LOG.exception("[TICKETS] Falha ao enviar avaliação %s | etapa=%s", protocol(row), kind)
+                await self.store.update(lambda state: get_ticket(state, row["id"])["review"].update(
+                    retryAt=timestamp() + REVIEW_RETRY_MS,
+                ))
+
+    async def run_reviews(self):
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            self.reviews_changed.clear()
+            try:
+                await self.process_reviews()
+            except Exception:
+                LOG.exception("[TICKETS] Falha ao consultar avaliações pendentes.")
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.reviews_changed.wait(), timeout=30)
 
     async def run_closures(self):
         await self.bot.wait_until_ready()
