@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID, RG_REVIEW_CHANNEL
+from ..panel_ui import NO_MENTIONS, legacy_panel_fields, panel_layout, send_panel
 from ..presentation import embed_card
 from ..runtime_logging import LOG, LoggedView, log_discord_failure
 from .economy import Form
@@ -65,7 +66,7 @@ class AdminView(LoggedView):
 
     @discord.ui.button(label="Atualizar", emoji="🔄", custom_id="gbrp:admin:refresh")
     async def refresh(self, interaction, _):
-        await interaction.response.edit_message(embed=dashboard(await self.cog.store.read()), view=self)
+        await send_panel(interaction, dashboard(await self.cog.store.read()), self, edit=True)
 
     @discord.ui.button(label="Pendências", emoji="📥", custom_id="gbrp:admin:pending")
     async def pending(self, interaction, _):
@@ -80,7 +81,7 @@ class AdminView(LoggedView):
                 for key, msg in list(records.items())[:9] if msg
             ]
             card.add_field(name=label, value="\n".join(lines)[:1000] or "Nenhuma.", inline=False)
-        await interaction.response.send_message(embed=card, ephemeral=True)
+        await send_panel(interaction, card)
 
     @discord.ui.button(label="Backup de dados", emoji="💾", custom_id="gbrp:admin:backup")
     async def backup(self, interaction, _):
@@ -89,9 +90,9 @@ class AdminView(LoggedView):
         await interaction.response.defer(ephemeral=True)
         state = await self.cog.store.update(lambda current: current, backup="painel_admin")
         data = json.dumps(state, ensure_ascii=False, indent=2).encode()
-        await interaction.edit_original_response(
-            embed=embed_card(section="Administração", title="Backup de estado", description="Guarde esta cópia em local privado."),
-            attachments=[discord.File(io.BytesIO(data), "backup_gramado.json")],
+        await send_panel(
+            interaction, embed_card(section="Administração", title="Backup de estado", description="Guarde esta cópia em local privado."),
+            files=[discord.File(io.BytesIO(data), "backup_gramado.json")],
         )
 
     @discord.ui.button(label="SSU", emoji="📡", custom_id="gbrp:admin:ssu")
@@ -154,12 +155,14 @@ class AdminView(LoggedView):
                         changed = await cog.close_vote(cancel=True)
                 except VoteError as error:
                     return await respond(i, str(error))
-                await respond(i, "Estado atualizado." if changed else "O estado já estava conforme solicitado.")
+                await send_panel(i, embed_card(section="Administração", title="📡 SSU e votação",
+                                               description="Estado atualizado." if changed else "O estado já estava conforme solicitado."),
+                                 view)
             button.callback = select
             view.add_item(button)
-        await interaction.response.send_message(
-            embed=embed_card(section="Administração", title="SSU e votação"),
-            view=view, ephemeral=True,
+        await send_panel(
+            interaction, embed_card(section="Administração", title="📡 SSU e votação",
+                                    description="Controle o status da cidade e a votação padrão."), view,
         )
 
 
@@ -201,11 +204,12 @@ class Panels(commands.Cog):
         if str(old.get("canal_id")) == str(interaction.channel_id) and old.get("msg_id"):
             with suppress(discord.NotFound):
                 previous = await interaction.channel.fetch_message(int(old["msg_id"]))
-        if previous and not previous.flags.components_v2:
-            await previous.edit(embed=dashboard(state), view=self.admin_view)
+        view = panel_layout(dashboard(state), self.admin_view)
+        if previous:
+            await previous.edit(view=view, allowed_mentions=NO_MENTIONS, **legacy_panel_fields(previous))
             message = previous
         else:
-            message = await interaction.channel.send(embed=dashboard(state), view=self.admin_view)
+            message = await interaction.channel.send(view=view, allowed_mentions=NO_MENTIONS)
         await self.store.update(lambda data: data.setdefault("admin_paineis", {}).update({
             str(GUILD_ID): {"canal_id": str(interaction.channel_id), "msg_id": str(message.id)}
         }))

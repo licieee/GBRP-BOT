@@ -88,7 +88,7 @@ class TicketOpeningTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(allowed["roles"], expected_roles)
                 self.assertNotIn("everyone", allowed["parse"])
                 for role_id in expected_roles:
-                    self.assertIn(f"<@&{role_id}>", welcome["content"])
+                    self.assertIn(f"<@&{role_id}>", welcome["view"].children[0].children[0].content)
                 self.assertEqual(row["cat"], kind)
                 self.assertEqual(row["state"], "open")
 

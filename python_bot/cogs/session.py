@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import DEVELOPER_ID, GUILD_ID, SSU_CHANNEL, STAFF_ROLES, VOTE_CHANNEL
+from ..panel_ui import send_panel
 from ..runtime_logging import LOG, LoggedView
 from .economy import Form, in_roles
 from .rg import CharacterError
@@ -173,7 +174,7 @@ class Session(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         current = session(await self.store.read())
         card = panel_card(current, logo=guild_logo(interaction.guild))
-        await interaction.edit_original_response(embed=card, view=SessionPanel(self))
+        await send_panel(interaction, card, SessionPanel(self))
 
     async def apply_action(self, interaction, action, poll=None):
         if not in_roles(interaction, STAFF_ROLES):
@@ -195,7 +196,7 @@ class Session(commands.Cog):
             LOG.info("[SESSÃO] %s | responsável=%s", action, interaction.user.id)
             synced = await self.sync()
         card = action_card(action, synced=synced, logo=guild_logo(interaction.guild))
-        await interaction.edit_original_response(embed=card)
+        await send_panel(interaction, card)
 
     async def vote(self, interaction, option):
         if (interaction.guild_id != GUILD_ID or interaction.channel_id != VOTE_CHANNEL

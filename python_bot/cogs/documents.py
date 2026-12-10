@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from ..config import GUILD_ID, STAFF_ROLES
+from ..panel_ui import send_panel
 from ..presentation import ACCENTS, embed_card
 from ..runtime_logging import LOG, LoggedView
 from ..storage import MySQLStorage
@@ -326,7 +327,7 @@ class Documents(commands.Cog):
             button = discord.ui.Button(label=label)
             button.callback = callback
             view.add_item(button)
-        await interaction.response.send_message(embed=card, view=view, ephemeral=True)
+        await send_panel(interaction, card, view)
 
     async def open_issue_form(self, interaction):
         if not in_roles(interaction, PERMIT_ROLES):
@@ -362,7 +363,7 @@ class Documents(commands.Cog):
                 return row
             row = await self.store.update(add)
             await self.audit_change(i, row, "Emissão de porte RP")
-            await i.edit_original_response(embed=embed_card(
+            await send_panel(i, embed_card(
                 section="Registro institucional", title="Porte RP emitido", protocol=row["id"],
                 description=f"RG: `{row['rg']}`\nValidade: {format_date(row['validade'])}",
             ))
@@ -422,7 +423,7 @@ class Documents(commands.Cog):
                 return row
             row = await self.store.update(change, backup="documentos")
             await self.audit_change(i, row, action)
-            await i.edit_original_response(embed=embed_card(
+            await send_panel(i, embed_card(
                 section="Registro institucional", title="Documento atualizado", protocol=row["id"],
                 description=f"Situação: **{NAMES.get(document_status(row), 'Indisponível')}**",
             ))

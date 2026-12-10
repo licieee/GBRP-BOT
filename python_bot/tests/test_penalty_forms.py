@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import discord
 
 from python_bot.cogs.discipline import (
     ApplyModal, DAY_MS, Discipline, DisciplineError, DisciplinePanel, EvidenceDownloads, ban_duration,
@@ -17,6 +18,10 @@ from python_bot.config import GUILD_ID
 MANAGER = 1517622790620975285
 PENALTY = dict(alvo="321", tipo="banimento", motivo="Motivo do comunicado temporário",
                quantidade=1, duracaoMs=7 * DAY_MS, duracao="7 dias", rascunhoDM="teste")
+
+
+def layout_button(view, label):
+    return next(item for item in view.walk_children() if getattr(item, "label", None) == label)
 
 
 class PenaltyFormTests(unittest.IsolatedAsyncioTestCase):
@@ -84,7 +89,7 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
     def interaction(self, *, guild=None, user=None):
         return SimpleNamespace(guild_id=guild, channel_id=self.channel.id, user=user or self.staff,
                                edit_original_response=AsyncMock(),
-                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: True),
                                followup=SimpleNamespace(send=AsyncMock()))
 
     def message(self, text="", *, attachment=None, guild=None, author=None):
@@ -98,11 +103,12 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
         modal.reason._value = PENALTY["motivo"]
         await modal.on_submit(interaction)
         view = self.channel.send.await_args.kwargs["view"]
-        self.assertIn("7 dias", view.card().description)
-        self.assertIn("DM", interaction.edit_original_response.await_args.kwargs["embed"].title)
+        self.assertIsInstance(view, discord.ui.LayoutView)
+        self.assertIn("7 dias", view.controls.card().description)
+        self.assertIn("DM", interaction.edit_original_response.await_args.kwargs["view"].children[0].children[0].content)
         self.cog.confirm_penalty.assert_not_awaited()
         review = self.interaction()
-        await view.review.callback(review)
+        await layout_button(view, "Revisar provas").callback(review)
         review.followup.send.assert_awaited_once()
         review.edit_original_response.assert_not_awaited()
         photo = SimpleNamespace(id=1001, filename="comprovante.pdf")
@@ -115,16 +121,17 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
             await self.inbox.receive(self.message(attachment=clip))
             await self.inbox.receive(self.message("https://example.com/video", attachment=photo))
         self.assertEqual(download.await_count, 2)
-        await view.review.callback(review)
+        await layout_button(view, "Revisar provas").callback(review)
         preview = review.edit_original_response.await_args.kwargs
-        self.assertIn("Arquivos:** 2", preview["embed"].description)
-        self.assertEqual(preview["embed"].fields[0].value, "<https://example.com/video>")
         review_view = preview["view"]
+        preview_text = "\n".join(item.content for item in review_view.walk_children() if isinstance(item, discord.ui.TextDisplay))
+        self.assertIn("Arquivos:** 2", preview_text)
+        self.assertIn("<https://example.com/video>", preview_text)
         await self.inbox.receive(self.message("https://example.com/outro"))
         self.assertIn("Clique em **Voltar**", self.channel.send.await_args.args[0])
         self.cog.confirm_penalty.assert_not_awaited()
         left, right = self.interaction(), self.interaction()
-        await asyncio.gather(review_view.confirm.callback(left), review_view.confirm.callback(right))
+        await asyncio.gather(layout_button(review_view, "Confirmar e publicar").callback(left), layout_button(review_view, "Confirmar e publicar").callback(right))
         self.cog.confirm_penalty.assert_awaited_once()
         owner, expected, files, links = self.cog.confirm_penalty.await_args.args
         self.assertEqual(owner, 123)
@@ -137,6 +144,7 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_draft_owner_dm_routes_here_and_whitelist_leaves_it_alone(self):
         await self.inbox.open(self.interaction(guild=GUILD_ID), PENALTY, "Comunicado de banimento")
         view = self.channel.send.await_args.kwargs["view"]
+        self.assertIsInstance(view, discord.ui.LayoutView)
         self.assertFalse(await view.interaction_check(self.interaction(user=SimpleNamespace(id=999))))
         self.assertFalse(self.inbox.captures(self.message("https://example.com", guild=GUILD_ID)))
         self.assertFalse(self.inbox.captures(self.message("https://example.com", author=SimpleNamespace(id=999))))
@@ -146,7 +154,7 @@ class PenaltyEvidenceTests(unittest.IsolatedAsyncioTestCase):
         store.read.assert_not_awaited()
         with self.assertRaisesRegex(DisciplineError, "em andamento"):
             await self.inbox.open(self.interaction(guild=GUILD_ID), PENALTY, "Comunicado de banimento")
-        await view.cancel.callback(self.interaction())
+        await layout_button(view, "Cancelar").callback(self.interaction())
         self.assertFalse(self.inbox.drafts)
         self.cog.confirm_penalty.assert_not_awaited()
 
@@ -232,20 +240,20 @@ class EvidenceFileTests(unittest.IsolatedAsyncioTestCase):
         interaction = SimpleNamespace(
             guild_id=GUILD_ID, filesize_limit=4,
             user=SimpleNamespace(id=1, roles=[SimpleNamespace(id=MANAGER)]),
-            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+            response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), is_done=lambda: True),
             edit_original_response=AsyncMock(side_effect=edit),
         )
         cog = Discipline(None, SimpleNamespace(copy_attachment_range=copy))
         view = EvidenceDownloads(cog, 1, row)
         self.assertTrue(await view.interaction_check(interaction))
         await view.send_part(interaction, "prova.mov", 0)
-        next_button = interaction.edit_original_response.await_args.kwargs["view"].children[1]
+        next_button = layout_button(interaction.edit_original_response.await_args.kwargs["view"], "Próxima parte")
         await next_button.callback(interaction)
-        await interaction.edit_original_response.await_args.kwargs["view"].children[1].callback(interaction)
+        await layout_button(interaction.edit_original_response.await_args.kwargs["view"], "Próxima parte").callback(interaction)
         self.assertEqual([name for name, _ in downloads], [f"prova.mov.parte-{i:04}" for i in range(1, 4)])
         self.assertEqual(b"".join(content for _, content in downloads), data)
         self.assertTrue(all(stream.closed for stream in streams))
-        self.assertTrue(interaction.edit_original_response.await_args.kwargs["view"].children[1].disabled)
+        self.assertTrue(layout_button(interaction.edit_original_response.await_args.kwargs["view"], "Próxima parte").disabled)
         interaction.response.defer.assert_awaited_with(ephemeral=True, thinking=True)
         interaction.user.roles.clear()
         self.assertFalse(await view.interaction_check(interaction))

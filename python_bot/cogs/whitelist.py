@@ -6,6 +6,7 @@ import discord
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID, STAFF_ROLES
+from ..panel_ui import NO_MENTIONS, panel_layout, panel_payload
 from ..presentation import ACCENTS, embed_card, recolour_card
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
 from ..storage import MySQLStorage
@@ -66,7 +67,11 @@ def expired(session):
 
 async def respond(interaction, text):
     if interaction.response.is_done():
-        await interaction.edit_original_response(content=text)
+        if (getattr(interaction.response, "type", None) == discord.InteractionResponseType.deferred_message_update
+                and interaction.message and interaction.message.flags.components_v2):
+            await interaction.followup.send(text, ephemeral=True, allowed_mentions=NO_MENTIONS)
+        else:
+            await interaction.edit_original_response(content=text)
     else:
         await interaction.response.send_message(text, ephemeral=True)
 
@@ -159,7 +164,8 @@ class Whitelist(commands.Cog):
                 return await respond(interaction, str(error))
             embed.set_image(url="attachment://" + filename)
             files = [discord.File(io.BytesIO(content), filename)]
-        await interaction.channel.send(embed=embed, view=self.views["panel"], files=files)
+        await interaction.channel.send(view=panel_layout(embed, self.views["panel"], files=files),
+                                       files=files, allowed_mentions=NO_MENTIONS)
         await respond(interaction, f"Painel de whitelist enviado em <#{interaction.channel_id}>!")
 
     async def start(self, interaction):
@@ -167,7 +173,7 @@ class Whitelist(commands.Cog):
             raise WhitelistError("Use o painel no servidor.")
         if interaction.user.get_role(VERIFIED):
             raise WhitelistError("Você já está na whitelist!")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         uid = str(interaction.user.id)
         async with self.lock:
             state = await self.store.read()
@@ -188,10 +194,8 @@ class Whitelist(commands.Cog):
                 raise WhitelistError("Você já tem uma whitelist em andamento no privado.")
             await self.store.update(lambda data: data.setdefault("sessoes", {}).update({uid: start_session()}))
             try:
-                await interaction.user.send(
-                    f"📋 Whitelist Gramado Brasil Roleplay. Você tem 24 horas para responder {len(QUESTIONS)} perguntas. "
-                    "Digite **cancelar** para desistir.", embed=question(0),
-                )
+                intro = f"📋 Você tem 24 horas para responder {len(QUESTIONS)} perguntas da whitelist."
+                await interaction.user.send(view=panel_layout(question(0), notice=intro), allowed_mentions=NO_MENTIONS)
             except discord.HTTPException as error:
                 await self.store.update(lambda data: data["sessoes"].pop(uid, None))
                 raise WhitelistError("Habilite mensagens diretas do servidor e tente novamente.") from error
@@ -232,13 +236,14 @@ class Whitelist(commands.Cog):
             await self.store.update(lambda data: data["sessoes"].update({uid: session}))
             if complete:
                 embed = review_embed(uid, session["respostas"], "📝 Revise suas respostas")
-                return await message.channel.send(embed=embed, view=self.views["confirm"])
-            await message.channel.send(embed=question(index + 1))
+                view, files = panel_payload(embed, self.views["confirm"])
+                return await message.channel.send(view=view, files=files, allowed_mentions=NO_MENTIONS)
+            await message.channel.send(view=panel_layout(question(index + 1)), allowed_mentions=NO_MENTIONS)
 
     async def confirm(self, interaction, restart):
         if interaction.guild_id is not None:
             raise WhitelistError("Confirme o envio pelo privado.")
-        await interaction.response.defer(ephemeral=True)
+        await interaction.response.defer(ephemeral=True, thinking=True)
         uid = str(interaction.user.id)
         async with self.lock:
             state = await self.store.read()
@@ -247,14 +252,13 @@ class Whitelist(commands.Cog):
                 raise WhitelistError("Este formulário não está mais ativo.")
             if restart:
                 await self.store.update(lambda data: data["sessoes"].update({uid: start_session()}))
-                await interaction.channel.send("Vamos recomeçar!", embed=question(0))
+                await interaction.channel.send(view=panel_layout(question(0), notice="Vamos recomeçar!"),
+                                               allowed_mentions=NO_MENTIONS)
                 text = "Formulário reiniciado."
             else:
                 channel = await self.review_channel()
-                request = await channel.send(
-                    embed=review_embed(uid, session["respostas"]), view=self.views["staff"],
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                view, files = panel_payload(review_embed(uid, session["respostas"]), self.views["staff"])
+                request = await channel.send(view=view, files=files, allowed_mentions=NO_MENTIONS)
 
                 def submitted(data):
                     data["sessoes"].pop(uid)
@@ -268,7 +272,17 @@ class Whitelist(commands.Cog):
                     raise
                 text = "✅ Pedido enviado! Aguarde a análise da staff."
         with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
-            await interaction.message.edit(view=None)
+            message = interaction.message
+            if message.flags.components_v2:
+                view = discord.ui.LayoutView.from_message(message)
+                for container in view.children:
+                    if isinstance(container, discord.ui.Container):
+                        for row in list(container.children):
+                            if isinstance(row, discord.ui.ActionRow):
+                                container.remove_item(row)
+                await message.edit(view=view, allowed_mentions=NO_MENTIONS)
+            else:
+                await message.edit(view=None)
         await respond(interaction, text)
 
     @staticmethod
@@ -276,9 +290,17 @@ class Whitelist(commands.Cog):
         if not is_staff(interaction) or interaction.channel_id != REVIEW_CHANNEL:
             raise WhitelistError("Só a staff pode analisar a whitelist no canal de revisão.")
         message = interaction.message
-        if not message or not message.embeds:
+        if not message:
             raise WhitelistError("Pedido sem ID do jogador.")
-        footer = message.embeds[0].footer.text or ""
+        if message.flags.components_v2:
+            footer = next((
+                item.content.removeprefix("-# ") for container in message.components
+                if isinstance(container, discord.components.Container)
+                for item in container.children
+                if isinstance(item, discord.components.TextDisplay) and item.content.startswith("-# ID: ")
+            ), "")
+        else:
+            footer = (message.embeds[0].footer.text or "") if message.embeds else ""
         user_id = footer.removeprefix("ID: ")
         if not user_id.isascii() or not user_id.isdigit() or not 15 <= len(user_id) <= 20:
             raise WhitelistError("Pedido sem ID do jogador.")
@@ -322,14 +344,30 @@ class Whitelist(commands.Cog):
 
                 await self.store.update(record_decision)
             result = "aprovado" if approve else "negado"
-            embed = recolour_card(
-                message.embeds[0], section="Whitelist", colour=ACCENTS["success" if approve else "danger"],
-            )
-            embed.add_field(name="📌 Resultado", value=f"**{result.upper()}** • {interaction.user.mention}", inline=False)
-            if reason:
-                embed.add_field(name="Motivo da negativa", value=reason)
             with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
-                await message.edit(embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
+                colour = ACCENTS["success" if approve else "danger"]
+                if message.flags.components_v2:
+                    view = discord.ui.LayoutView.from_message(message)
+                    container = next(item for item in view.children if isinstance(item, discord.ui.Container))
+                    container.accent_colour = colour
+                    for row in list(container.children):
+                        if isinstance(row, discord.ui.ActionRow):
+                            container.remove_item(row)
+                    summary = f"**📌 Resultado** · **{result.upper()}** • {interaction.user.mention}"
+                    attachments = list(message.attachments)
+                    if reason and view.content_length() + len(summary) + len(reason) + 25 > 3900:
+                        attachments.append(discord.File(io.BytesIO(reason.encode("utf-8")), "motivo.txt"))
+                        container.add_item(discord.ui.File("attachment://motivo.txt"))
+                    elif reason:
+                        summary += f"\n**Motivo da negativa**\n{reason}"
+                    container.add_item(discord.ui.TextDisplay(summary))
+                    await message.edit(view=view, attachments=attachments, allowed_mentions=NO_MENTIONS)
+                else:
+                    embed = recolour_card(message.embeds[0], section="Whitelist", colour=colour)
+                    embed.add_field(name="📌 Resultado", value=f"**{result.upper()}** • {interaction.user.mention}", inline=False)
+                    if reason:
+                        embed.add_field(name="Motivo da negativa", value=reason)
+                    await message.edit(embed=embed, view=None, allowed_mentions=NO_MENTIONS)
             with log_discord_failure(LOG, "Falha em operação secundária de Whitelist."):
                 user = member or await self.bot.fetch_user(int(user_id))
                 text = f"Seu pedido de whitelist foi **{result}**."

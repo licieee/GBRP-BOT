@@ -12,6 +12,7 @@ from uuid import uuid4
 import discord
 from discord import app_commands
 from discord.ext import commands
+from ..panel_ui import panel_layout, send_panel
 
 from ..config import GUILD_ID, RG_REVIEW_CHANNEL
 from ..runtime_logging import LOG, LoggedModal, LoggedView, log_discord_failure
@@ -218,10 +219,7 @@ class RGPanel(LoggedView):
                 buttons.append(button)
         for button in buttons:
             view.add_item(button)
-        await interaction.response.send_message(
-            embed=panel_embed("🪪 Escolha o personagem", "\n".join(lines)),
-            view=view if buttons else None, ephemeral=True, allowed_mentions=NO_PINGS,
-        )
+        await send_panel(interaction, panel_embed("🪪 Escolha o personagem", "\n".join(lines)), view)
 
 
 class ReviewRG(LoggedView):
@@ -301,7 +299,8 @@ class RG(commands.Cog):
                 return await respond(interaction, str(error))
             card.set_image(url=f"attachment://{name}")
             files.append(discord.File(io.BytesIO(content), name))
-        await interaction.channel.send(embed=card, files=files, view=self.panel_view, allowed_mentions=NO_PINGS)
+        await interaction.channel.send(view=panel_layout(card, self.panel_view, files=files), files=files,
+                                       allowed_mentions=NO_PINGS)
         await respond(interaction, "Painel de RG enviado.")
 
     async def new_request(self, key, details, photo, filename):

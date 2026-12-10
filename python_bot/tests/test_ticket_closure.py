@@ -53,9 +53,10 @@ class TicketClosureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(closure_runs_at(row), 0)
         with patch("python_bot.cogs.tickets.timestamp", return_value=200):
             await self.cog.finalize_closure(row)
-        notice = self.channel.send.call_args.kwargs["embed"]
-        self.assertIn("5 segundos", notice.description)
-        self.assertIn("Encerrado", notice.description)
+        notice = self.channel.send.call_args.kwargs["view"]
+        body = "\n".join(item.content for item in notice.walk_children() if isinstance(item, discord.ui.TextDisplay))
+        self.assertIn("5 segundos", body)
+        self.assertIn("Encerrado", body)
         self.channel.delete.assert_not_awaited()
         row = scheduled_closures(self.state)[0]
         self.assertEqual(closure_runs_at(row), 5200)
