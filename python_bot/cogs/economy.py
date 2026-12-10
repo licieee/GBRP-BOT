@@ -19,6 +19,7 @@ from .whitelist import respond
 ECON_ADMIN = {1531425079920037988, 1531410769223221289, 1531410607939649568}
 JUDGES = {1531421996473385091, 1531421767950930041, 1531420294474891264, 1531420673233260686}
 PC, PF = 1529990606506692678, 1529990770491392091
+POLICE_FINANCE_ROLES = {PC, PF} | ECON_ADMIN
 ENTREPRENEUR, FACTION = 1531416178793381929, 1531416010328899755
 BANK_OPEN = 1575286184886804771
 BANK_INTELLIGENCE = 1575286242902548622
@@ -519,10 +520,10 @@ class Economy(commands.Cog):
             ("codigo", "Protocolo ou número do mandado", 90, 2), ("motivo", "Justificativa", 300, 10)
         ), revoke))
 
-    async def police_panel(self, interaction, page=0):
+    async def police_panel(self, interaction, page=0, *, back=None):
         from .bank_ui import navigation, notice, paginate, present, text_value
 
-        roles = {PC, PF} | ECON_ADMIN
+        roles = POLICE_FINANCE_ROLES
         if not in_roles(interaction, roles):
             return await notice(interaction, "Acesso restrito", "Inteligência financeira exclusiva da PC/PF autorizada.")
         e = economy(await self.store.read())
@@ -543,11 +544,11 @@ class Economy(commands.Cog):
             records = statement_rows(current, row)
             result = self.hub.card(i, "Registro policial", "📜 Extrato autorizado",
                                    f"{len(records)} movimentações no período autorizado.", protocol=row["numero"], roles={PC, PF})
-            result.button("Voltar", self.police_panel, emoji="↩️")
+            result.button("Voltar", lambda j: self.police_panel(j, page, back=back), emoji="↩️")
             await present(i, result, file=statement_file(records, "extrato-judicial.txt"))
             await self.audit(i, "Consulta de extrato judicial", f"Mandado `{text_value(row['id'])}`")
 
         if rows:
             card.select([(r["id"], r["numero"], r.get("periodoTexto")) for r in rows], report)
-        navigation(card, self.police_panel, page=page, last=last)
+        navigation(card, lambda j, p: self.police_panel(j, p, back=back), back, page, last)
         await present(interaction, card, edit=True)

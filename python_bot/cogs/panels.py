@@ -218,6 +218,10 @@ class Panels(commands.Cog):
     async def documents(self, interaction: discord.Interaction):
         await self.dispatch(interaction, "Documents", "dashboard")
 
+    @painel.command(name="policiais", description="Abre a central de operações policiais")
+    async def police(self, interaction: discord.Interaction):
+        await self.dispatch(interaction, "Police", "dashboard")
+
     @painel.command(name="punicao", description="Central disciplinar da staff")
     async def discipline(self, interaction: discord.Interaction):
         await self.dispatch(interaction, "Discipline", "dashboard")
