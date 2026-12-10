@@ -123,7 +123,8 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         forum.archived_threads = archived
         state["documentos"] = {
             code: {"tipo": "porte", "nome": "Personagem RP", "status": "ativo", "motivo": "justificativa privada"},
-            "PORTE-10002": {"tipo": "porte", "nome": "Outro Personagem", "status": "revogado"},
+            "PORTE-10002": {"tipo": "porte", "nome": "Outro Personagem", "status": "revogado",
+                            "armas": ["colt_m1911", "beretta_m9"]},
         }
         cog = FunctionalPublications(SimpleNamespace(user=legacy.author, fetch_channel=AsyncMock(return_value=forum)), store)
         next_thread = SimpleNamespace(id=18)
@@ -138,10 +139,12 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         thread.edit.assert_awaited_once_with(name="Personagem RP")
         self.assertEqual(legacy.edit.await_args.kwargs["embed"].title, edited.title)
         self.assertNotIn("justificativa privada", str(legacy.edit.await_args.kwargs["embed"].to_dict()))
+        self.assertNotIn("Modelos autorizados no RP", str(legacy.edit.await_args.kwargs["embed"].to_dict()))
         cog.bot.fetch_channel.assert_awaited_once_with(PERMIT_FORUM_ID)
         self.assertEqual(forum.create_thread.await_args.kwargs["name"], "Outro Personagem")
         self.assertEqual(forum.create_thread.await_args.kwargs["applied_tags"], [tag])
         self.assertIn("REVOGADA", forum.create_thread.await_args.kwargs["embed"].fields[0].value)
+        self.assertEqual(forum.create_thread.await_args.kwargs["embed"].fields[-1].value, "Colt M1911, Beretta M9")
         self.assertEqual(state["publicacoesPortes"]["registros"][code]["canal"], "17")
         await cog.reconcile("porte")
         forum.create_thread.assert_awaited_once()
@@ -149,6 +152,7 @@ class PublicationTests(unittest.IsolatedAsyncioTestCase):
         state["documentos"]["PORTE-10002"]["arquivadoEm"] = 123
         await cog.reconcile("porte")
         self.assertIn("ARQUIVADA", next_msg.edit.await_args.kwargs["embed"].fields[0].value)
+        self.assertEqual(next_msg.edit.await_args.kwargs["embed"].fields[-1].value, "Colt M1911, Beretta M9")
         forum.create_thread.assert_awaited_once()
 
     async def test_shared_channel_is_never_renamed(self):

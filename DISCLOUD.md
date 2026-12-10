@@ -18,13 +18,14 @@ usam Components V2, com extratos anexados e avisos privados.
 - `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
   membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
   separados, vinculados a eventos RP, com processamento no MySQL.
-- Em `/painel banco staff`, **Pagar assalto RP** pede o tipo de evento, os
-  perfis do Discord e o valor total. O painel mostra o valor de cada
-  personagem antes da confirmação e gera o protocolo automaticamente. Assaltos
-  exigem ao menos quatro participantes com cargo de facção.
+- Em `/painel banco staff`, **Pagar assalto RP** aceita um ou mais participantes
+  com cargo de facção. No Assalto RP, o painel divide o total entre os
+  participantes quando houver mais de um. No Evento RP, cada participante
+  recebe o valor informado. A confirmação mostra os valores por personagem
+  e o protocolo é gerado automaticamente.
 - Em **Adicionar dinheiro**, escolha os perfis ou uma empresa pelo nome.
-  Créditos para pessoas são divididos em centavos e créditos para empresas
-  entram diretamente no caixa empresarial.
+  Cada personagem recebe o valor informado. Créditos para empresas entram
+  diretamente no caixa empresarial.
 - `/judicial processos` controla autorizações. A inteligência financeira em `/painel policiais` exige
   autorização vigente, com corporação, conta e período delimitados.
 - `/cassino` oferece partidas gratuitas com pontos separados do patrimônio.
@@ -173,8 +174,9 @@ mensagem principal acompanha as permissões do canal. Os dados do
 personagem aparecem nas respostas privadas. O botão **Instruções**
 explica todas as etapas.
 
-- **Emitir porte** seleciona o titular e o RG aprovado e pede validade
-  e fundamentação RP.
+- **Emitir porte** seleciona o titular e o RG aprovado e pede validade,
+  fundamentação RP e os modelos autorizados. Escolha Colt M1911, Beretta M9
+  ou os dois no mesmo porte. Os modelos selecionados aparecem no fórum de portes.
 - **Cadastrar** registra o vínculo entre a instituição e o personagem.
   **Emitir funcional** confirma a emissão pelo painel. A emissão automática
   já existente continua disponível quando o bot sincroniza o vínculo.

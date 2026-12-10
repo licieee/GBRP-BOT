@@ -18,7 +18,8 @@ PANEL_FOOTER = "Gramado Brasil Roleplay • Alto Comando • Central de document
 DENIED = "A Central de Documentos é exclusiva do Alto Comando."
 
 GUIDE = (
-    ("📋 Emitir porte", "Selecione o membro e o personagem. Informe a validade em dias e a fundamentação RP. "
+    ("📋 Emitir porte", "Selecione o membro e o personagem. Escolha Colt M1911, Beretta M9 ou os dois modelos. "
+                       "Informe a validade em dias e a fundamentação RP. "
                        f"O registro é sincronizado com <#{PERMIT_FORUM_ID}>."),
     ("🪪 Emitir funcional", "Selecione o membro, a instituição indicada pelos cargos do Discord e o RG aprovado. "
                            f"Justifique a emissão. O bot sincroniza o documento com <#{FUNCTIONAL_CHANNEL_ID}>."),

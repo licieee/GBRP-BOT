@@ -21,6 +21,7 @@ from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
 from .whitelist import respond
 
 HIGH_COMMAND = HIGH_COMMAND_ROLE
+PERMIT_MODELS = {"colt_m1911": "Colt M1911", "beretta_m9": "Beretta M9"}
 INSTITUTIONS = {
     "PC": (1529990606506692678, 'Polícia Civil (PCRS)', None),
     "BM": (1529988637956112574, 'Brigada Militar (BMRS)', None),
@@ -199,6 +200,13 @@ def document_actions(row):
         "vencido": ("renovar", "revogar"),
     }.get(document_status(row), ())
     return tuple(action for action in actions if action != "renovar" or row["tipo"] == "porte")
+
+
+def permit_models_text(row):
+    models = row.get("armas")
+    if not isinstance(models, (list, tuple)):
+        return ""
+    return ", ".join(name for code, name in PERMIT_MODELS.items() if code in models)
 
 
 def document_panel(title, description):
@@ -570,6 +578,8 @@ class Documents(commands.Cog):
         if not row or row.get("tipo") not in {"porte", "funcional"}:
             return await respond(interaction, "Documento indisponível.")
         card = document_panel("⚙️ Gerenciar documento", f"**Protocolo:** `{code}` • **RG:** `{row['rg']}`")
+        if row["tipo"] == "porte" and (models := permit_models_text(row)):
+            card.add_field(name="Modelos autorizados no RP", value=models, inline=False)
         view = DocumentView(interaction.user.id)
         for action in document_actions(row):
             button = discord.ui.Button(label=action.capitalize(),
@@ -587,10 +597,18 @@ class Documents(commands.Cog):
     async def open_issue_form(self, interaction, *, target=None):
         if not document_access(interaction):
             return await respond(interaction, "Sem autorização para emitir porte de RP.")
+        model_select = discord.ui.Select(
+            placeholder="Selecione um ou os dois modelos", min_values=1, max_values=len(PERMIT_MODELS), required=True,
+            options=[discord.SelectOption(label=name, value=code) for code, name in PERMIT_MODELS.items()],
+        )
 
         async def issue(i, fields):
             if not document_access(i):
                 raise CharacterError("Sem autorização para emitir porte de RP.")
+            selected = model_select.values
+            models = [code for code in PERMIT_MODELS if code in selected]
+            if not models or len(models) != len(selected):
+                raise CharacterError("Selecione um ou os dois modelos disponíveis para o porte RP.")
             if target:
                 key, expected = target
             else:
@@ -614,7 +632,7 @@ class Documents(commands.Cog):
                 now = timestamp()
                 row = dict(id=code, tipo="porte", uid=key, rg=rg["numero"], nome=rg["nome"], em=now,
                            validade=now + days * 86_400_000, status="ativo", emissor=str(i.user.id),
-                           motivo=fields["motivo"], historico=[])
+                           motivo=fields["motivo"], armas=models, historico=[])
                 add_event(row, "emissão", fields["motivo"])
                 row["historico"][-1]["autor"] = str(i.user.id)
                 docs[code] = row
@@ -623,12 +641,15 @@ class Documents(commands.Cog):
             await self.audit_change(i, row, "Emissão de porte RP")
             await send_panel(i, embed_card(
                 section="Registro institucional", title="Porte RP emitido", protocol=row["id"],
-                description=f"RG: `{row['rg']}`\nValidade: {format_date(row['validade'])}",
+                description=f"**RG** `{row['rg']}`\n**Validade** {format_date(row['validade'])}\n"
+                            f"**Modelos autorizados no RP** {permit_models_text(row)}",
             ))
         fields = [("dias", "Validade em dias", 4, 1), ("motivo", "Fundamentação RP", 250, 5)]
         if not target:
             fields.insert(0, ("titular", "ID do Discord e personagem (1 ou 2)", 30, 17))
-        await interaction.response.send_modal(Form("Emitir porte de RP", fields, issue))
+        form = Form("Emitir porte de RP", fields, issue)
+        form.add_item(discord.ui.Label(text="Modelos autorizados no RP", component=model_select))
+        await interaction.response.send_modal(form)
 
     async def open_manage_form(self, interaction, *, selected=None):
         if not document_access(interaction):

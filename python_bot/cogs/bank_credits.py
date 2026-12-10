@@ -12,10 +12,10 @@ from .rg import CharacterError, mention_character
 from .rg_photo import owner_and_slot, slot_key, timestamp
 
 SECTION = "Administração bancária"
-CREDIT_TYPES = {
-    "credito": ("Crédito administrativo", 1),
-    "evento": ("Evento RP", 1),
-    "assalto": ("Assalto RP", 4),
+CREDIT_TITLES = {
+    "credito": "Crédito administrativo",
+    "evento": "Evento RP",
+    "assalto": "Assalto RP",
 }
 
 
@@ -49,14 +49,15 @@ def member_accounts(state, owner):
     return tuple(choices)
 
 
-def distribute(total, destinations, kind):
-    minimum = CREDIT_TYPES[kind][1]
+def member_allocations(amount, destinations, kind):
     owners = {owner_and_slot(target.key)[0] for target in destinations}
-    if not minimum <= len(destinations) <= 25 or len(owners) != len(destinations):
-        raise CharacterError(f"Selecione de {minimum} a 25 membros distintos.")
-    if total < len(destinations):
+    if not 1 <= len(destinations) <= 25 or len(owners) != len(destinations):
+        raise CharacterError("Selecione de 1 a 25 membros distintos.")
+    if kind != "assalto":
+        return [(target, amount) for target in destinations]
+    if amount < len(destinations):
         raise CharacterError("O valor total deve permitir pelo menos R$ 0,01 para cada participante.")
-    share, remainder = divmod(total, len(destinations))
+    share, remainder = divmod(amount, len(destinations))
     return [(target, share + (index < remainder)) for index, target in enumerate(destinations)]
 
 
@@ -64,15 +65,16 @@ def allocations_text(allocations):
     return "\n".join(f"{target.label()} • `{funds(value)}`" for target, value in allocations)
 
 
-def apply_member_credits(state, actor, kind, total, destinations):
-    allocations = distribute(total, destinations, kind)
+def apply_member_credits(state, actor, kind, amount, destinations):
+    allocations = member_allocations(amount, destinations, kind)
+    total = sum(value for _, value in allocations)
     accounts = [(target, value, personal_account(state, target.key, target.number)) for target, value in allocations]
     if any(locked(account) for _, _, account in accounts):
         raise CharacterError("Uma das contas foi bloqueada. Revise os destinatários.")
     e = economy(state)
     event = kind != "credito"
     code = identifier("EVT" if event else "CRD")
-    reason = CREDIT_TYPES[kind][0]
+    reason = CREDIT_TITLES[kind]
     receipts = []
     for target, value, account in accounts:
         if event:
@@ -97,7 +99,7 @@ def apply_member_credits(state, actor, kind, total, destinations):
         result = dict(id=code, tipo="credito_admin_lote", uid=actor, valor=total, motivo=reason, em=timestamp(),
                       recibos=[receipt["id"] for receipt in receipts])
         e.setdefault("creditosAdministrativos", {})[code] = result
-    return {**result, "divisao": allocations_text(allocations)}
+    return {**result, "destinatarios": allocations_text(allocations)}
 
 
 def company_destination(e, key, number):
@@ -111,10 +113,11 @@ class StaffCredits:
     async def faction_rewards(self, i):
         self.require(i, ECON_ADMIN)
         card = self.card(i, "Facções RP", "🎭 Pagar assalto ou evento RP",
-                         "Escolha o tipo de crédito. O valor total será dividido entre as carteiras de facção escolhidas.",
+                         "No Assalto RP, o valor total é repartido entre os participantes. "
+                         "No Evento RP, cada participante recebe o valor informado.",
                          roles=ECON_ADMIN)
-        card.select([("assalto", "Assalto RP", "Mínimo de quatro participantes"),
-                     ("evento", "Evento RP", "Um ou mais participantes")],
+        card.select([("assalto", "Assalto RP", "Valor total para um ou mais participantes"),
+                     ("evento", "Evento RP", "Valor integral por participante")],
                     self.credit_profiles, placeholder="Selecione o tipo de evento")
         card.button("Voltar", self.staff, emoji="↩️")
         await present(i, card, edit=True)
@@ -131,18 +134,18 @@ class StaffCredits:
 
     async def credit_profiles(self, i, kind):
         self.require(i, ECON_ADMIN)
-        title, minimum = CREDIT_TYPES[kind]
+        title = CREDIT_TITLES[kind]
         card = self.card(i, SECTION if kind == "credito" else "Facções RP", f"👥 {title} • Participantes",
                          "Selecione os perfis do Discord. Se um membro tiver dois personagens com conta, escolha o personagem na próxima etapa.",
                          roles=ECON_ADMIN)
-        menu = discord.ui.UserSelect(placeholder="Selecione os perfis dos participantes", min_values=minimum, max_values=25)
+        menu = discord.ui.UserSelect(placeholder="Selecione os perfis dos participantes", min_values=1, max_values=25)
 
         async def choose(j):
             self.require(j, ECON_ADMIN)
             members = tuple(menu.values)
             owners = {member.id for member in members}
-            if not minimum <= len(members) <= 25 or len(owners) != len(members):
-                raise CharacterError(f"Selecione de {minimum} a 25 membros distintos.")
+            if not 1 <= len(members) <= 25 or len(owners) != len(members):
+                raise CharacterError("Selecione de 1 a 25 membros distintos.")
             if any(member.bot for member in members):
                 raise CharacterError("Escolha perfis de membros do servidor.")
             await j.response.defer()
@@ -174,20 +177,24 @@ class StaffCredits:
                         lambda j, key: self.credit_characters(j, kind, options, chosen + (accounts[key],)),
                         placeholder="Selecione o personagem")
         else:
-            card = self.card(i, section, f"👥 {CREDIT_TYPES[kind][0]} • Destinatários",
-                             "\n".join(row.label() for row in chosen) + "\n\nInforme o valor total para ver a divisão.",
+            note = ("Informe o valor total do assalto." if kind == "assalto"
+                    else "Informe o valor a creditar para cada destinatário.")
+            card = self.card(i, section, f"👥 {CREDIT_TITLES[kind]} • Destinatários",
+                             "\n".join(row.label() for row in chosen) + f"\n\n{note}",
                              roles=ECON_ADMIN)
             card.button("Informar valor", self.member_credit_form(kind, chosen), emoji="💵", style=SUCCESS)
         card.button("Trocar participantes", back, emoji="↩️")
         await present(i, card, edit=True)
 
     def member_credit_form(self, kind, destinations):
-        title = CREDIT_TYPES[kind][0]
+        title = CREDIT_TITLES[kind]
         section = SECTION if kind == "credito" else "Facções RP"
+        label = "Valor total em R$" if kind == "assalto" else "Valor por destinatário em R$"
 
         async def prepare(i, fields):
-            total = cents(fields["valor"])
-            allocations = distribute(total, destinations, kind)
+            amount = cents(fields["valor"])
+            allocations = member_allocations(amount, destinations, kind)
+            total = sum(value for _, value in allocations)
 
             async def verify_members(actor):
                 for target in destinations:
@@ -199,10 +206,10 @@ class StaffCredits:
             await self.confirm(i, section, f"Confirmar • {title}",
                                f"**Valor total** `{funds(total)}` • {len(destinations)} participante(s)\n\n"
                                + allocations_text(allocations),
-                               lambda actor, state: apply_member_credits(state, str(actor.user.id), kind, total, destinations),
+                               lambda actor, state: apply_member_credits(state, str(actor.user.id), kind, amount, destinations),
                                roles=ECON_ADMIN, back=lambda j: self.credit_profiles(j, kind), preflight=verify_members)
 
-        return self.form(title, (("valor", "Valor total em R$", 25, 1),), prepare, roles=ECON_ADMIN)
+        return self.form(title, (("valor", label, 25, 1),), prepare, roles=ECON_ADMIN)
 
     async def credit_companies(self, i, page=0):
         self.require(i, ECON_ADMIN)

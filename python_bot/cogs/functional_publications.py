@@ -13,7 +13,7 @@ from ..config import FUNCTIONAL_CHANNEL_ID as CHANNEL_ID
 from ..config import GUILD_ID, PERMIT_FORUM_ID
 from ..presentation import ACCENTS, embed_card
 from .document_dashboard import forum_post_options
-from .documents import NAMES, document_status, format_date
+from .documents import NAMES, document_status, format_date, permit_models_text
 from .rg_photo import owner_and_slot, timestamp
 
 log = logging.getLogger(__name__)
@@ -51,6 +51,8 @@ def projection(document, previous=None, profiles=None):
     if rg and rg.get("numero") and str(rg["numero"]) == str(document.get("rg")):
         result["nome"] = rg.get("nome") or rg.get("nome_completo") or result["nome"]
     result["situacao"] = document_status(document)
+    if document.get("tipo") == "porte" and permit_models_text(document):
+        result["armas"] = document["armas"]
     return result
 
 
@@ -133,6 +135,8 @@ def permit_card(document_id, data, title=None):
         ("⌛ Validade", format_date(data.get("validade"))),
     ):
         card.add_field(name=label, value=value)
+    if models := permit_models_text(data):
+        card.add_field(name="Modelos autorizados no RP", value=models, inline=False)
     if situation == "suspenso" and data.get("suspensoAte"):
         card.add_field(name="Suspenso até", value=format_date(data["suspensoAte"]))
     return card.set_footer(text=footer_marker(document_id, "porte"))
