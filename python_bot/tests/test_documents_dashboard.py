@@ -1,0 +1,63 @@
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from python_bot.cogs.documents import DOCUMENT_ADMIN_ROLES, Documents
+from python_bot.cogs.economy import PF
+from python_bot.cogs.rg import CharacterError
+from python_bot.config import GUILD_ID
+from python_bot.tests.test_cogs import MemoryStore
+
+OWNER = 111111111111111111
+
+
+class DocumentsDashboardTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.store = MemoryStore({
+            "rgs": {str(OWNER): {"numero": "RG1", "nome": "Helena"}},
+            "documentos": {"FUNC-1": {
+                "id": "FUNC-1", "tipo": "funcional", "uid": str(OWNER), "rg": "RG1",
+                "v41Instituicao": "PF", "status": "ativo",
+            }},
+        })
+        self.audit = AsyncMock()
+        self.cog = Documents(SimpleNamespace(get_cog=lambda _: SimpleNamespace(audit=self.audit)), self.store)
+
+    def interaction(self, *role_ids):
+        return SimpleNamespace(
+            guild_id=GUILD_ID, user=SimpleNamespace(id=222, roles=[SimpleNamespace(id=r) for r in role_ids]),
+            response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock(), is_done=lambda: False),
+            edit_original_response=AsyncMock(),
+        )
+
+    async def test_panel_keeps_document_permissions(self):
+        admin = self.interaction(next(iter(DOCUMENT_ADMIN_ROLES)))
+        await self.cog.dashboard(admin)
+        card = admin.response.send_message.await_args.kwargs["embed"]
+        self.assertEqual([field.name for field in card.fields], ["Identidades funcionais", "Portes RP"])
+        police = self.interaction(PF)
+        await self.cog.dashboard(police)
+        card = police.response.send_message.await_args.kwargs["embed"]
+        self.assertEqual([field.name for field in card.fields], ["Portes RP"])
+        outsider = self.interaction()
+        await self.cog.dashboard(outsider)
+        outsider.response.send_message.assert_awaited_once_with(
+            "Sem autorização para administrar documentos.", ephemeral=True,
+        )
+
+    async def test_permit_issue_and_status_change_register_audit(self):
+        police = self.interaction(PF)
+        await self.cog.open_issue_form(police)
+        issue = police.response.send_modal.await_args.args[0]
+        await issue.callback(police, {"titular": f"{OWNER} 1", "dias": "30", "motivo": "Fundamentação RP"})
+        permit = next(row for row in self.store.state["documentos"].values() if row["tipo"] == "porte")
+        self.audit.assert_awaited_once()
+        police.edit_original_response.assert_awaited_once()
+
+        await self.cog.open_manage_form(police)
+        manage = police.response.send_modal.await_args.args[0]
+        with self.assertRaisesRegex(CharacterError, "sem autorização"):
+            await manage.callback(police, {"codigo": "FUNC-1", "acao": "suspender", "dias": "3", "motivo": "Teste RP"})
+        await manage.callback(police, {"codigo": permit["id"], "acao": "suspender", "dias": "3", "motivo": "Teste RP"})
+        self.assertEqual(self.store.state["documentos"][permit["id"]]["status"], "suspenso")
+        self.assertEqual(self.audit.await_count, 2)
