@@ -113,6 +113,17 @@ Os painéis usam o MySQL ativo da Discloud. A atualização preserva os
 IDs internos e os vínculos existentes de publicação, sem exigir nova
 importação do snapshot.
 
+## Sessão e votação
+
+Use `/sessao` para abrir e apurar a votação, iniciar ou fechar a sessão.
+Ao abrir a votação ou iniciar a sessão, o aviso público usa o cargo
+**Server Start Up** (`1529664318591865042`). O encerramento sai sem menções.
+
+No início do bot, procure `[SESSÃO] Notificações de votação e abertura configuradas`
+para identificar esta versão. Se o cargo não puder ser mencionado no canal, o bot
+registra o motivo no console da Discloud. Um membro com esse cargo pode receber a
+notificação mesmo quando a menção é somente ao cargo.
+
 ## Comunicados oficiais
 
 Use `/comunicado criar canal:#comunicados` e, se quiser, anexe um banner

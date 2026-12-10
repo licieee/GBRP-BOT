@@ -189,6 +189,8 @@ class Session(commands.Cog):
     async def cog_load(self):
         self.bot.add_view(self.ballot)
         self.retry_publications.start()
+        LOG.info("[SESSÃO] Notificações de votação e abertura configuradas para o cargo Server Start Up (%s).",
+                 SSU_PING_ROLE)
 
     def cog_unload(self):
         self.ballot.stop()
@@ -328,6 +330,19 @@ class Session(commands.Cog):
                 return message
         return None
 
+    @staticmethod
+    def announcement_mentions(channel, content):
+        if not content:
+            return NO_MENTIONS
+        role = channel.guild.get_role(SSU_PING_ROLE)
+        if role is None:
+            LOG.warning("[SESSÃO] Cargo Server Start Up (%s) não encontrado no servidor.", SSU_PING_ROLE)
+        elif not role.mentionable and (
+            channel.guild.me is None or not channel.permissions_for(channel.guild.me).mention_everyone
+        ):
+            LOG.warning("[SESSÃO] O bot não pode notificar o cargo Server Start Up (%s) neste canal.", SSU_PING_ROLE)
+        return SESSION_ROLE_MENTIONS
+
     async def publish(self, channel, current, destination, previous):
         desired = current["avisos"][destination]
         card = notice_card(current, destination, logo=guild_logo(channel.guild))
@@ -339,7 +354,7 @@ class Session(commands.Cog):
         if message is None:
             message = await channel.send(
                 content=content, embed=card, view=view,
-                allowed_mentions=SESSION_ROLE_MENTIONS if content else NO_MENTIONS,
+                allowed_mentions=self.announcement_mentions(channel, content),
                 nonce=f"st:{destination}:{desired['versao']}",
             )
             LOG.info("[SESSÃO] Aviso publicado | tipo=%s | canal=%s | cargo mencionado=%s",
