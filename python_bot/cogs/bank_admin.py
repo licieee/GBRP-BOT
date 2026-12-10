@@ -4,6 +4,7 @@ import re
 
 import discord
 
+from .bank_credits import StaffCredits
 from .bank_markets import DAY, PRODUCTS, WEEK, basis_points, integer, markets, new_coin, portfolio
 from .bank_operations import (
     CONVERTING, LEVELS, cancel_conversion, close_account, company_for, decide_dividend, delist,
@@ -11,11 +12,11 @@ from .bank_operations import (
 )
 from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
 from .economy import (
-    BANK_OPEN, ECON_ADMIN, FACTION, MAX_BALANCE, available, cents, company_status, credit, debit, economy,
-    funds, identifier, in_roles, ledger, locked, statement_file,
+    BANK_OPEN, ECON_ADMIN, available, cents, company_status, debit, economy,
+    funds, in_roles, ledger, locked, statement_file,
 )
 from .rg import CharacterError, mention_character
-from .rg_photo import eligible, owner_and_slot, timestamp
+from .rg_photo import owner_and_slot, timestamp
 from ..presentation import display_time
 
 ADMIN = "Administração bancária"
@@ -35,7 +36,7 @@ def member_id(value):
     return match[1]
 
 
-class AdminBank:
+class AdminBank(StaffCredits):
     async def staff(self, i, page=0):
         if not in_roles(i, ECON_ADMIN):
             return await notice(i, "Acesso restrito", "Somente a administração econômica pode acessar.")
@@ -64,12 +65,12 @@ class AdminBank:
         for row in (
             (("Publicar banco", "🏦", self.publish_bank, PRIMARY), ("Ver empresas", "🏢", self.companies, PRIMARY),
              ("Consultar contas", "🔎", self.staff_accounts, PRIMARY)),
-            (("Pagar assalto RP", "🎭", self.faction_rewards(), PRIMARY), ("Adicionar dinheiro", "➕", self.adjust_form(True), SUCCESS),
+            (("Pagar assalto RP", "🎭", self.faction_rewards, PRIMARY), ("Adicionar dinheiro", "➕", self.add_money, SUCCESS),
              ("Remover conta", "🗄️", lambda j: self.staff_accounts(j, closing=True), DANGER)),
             (("Gerenciar comunicados", "📢", self.bank_notices, PRIMARY), ("Atualizar painel", "🔄", self.staff, discord.ButtonStyle.secondary)),
             (("Gerenciar investimentos", "📈", self.staff_markets, PRIMARY), ("Gerenciar salários", "💵", self.staff_salary, PRIMARY),
              ("Gerenciar cassino", "🎰", self.staff_casino, PRIMARY)),
-            (("Debitar dinheiro", "➖", self.adjust_form(False), DANGER),
+            (("Debitar dinheiro", "➖", self.debit_form(), DANGER),
              ("Carteiras de facção", "💼", lambda j: self.staff_accounts(j, faction=True), PRIMARY),
              ("Configurar canais e taxa RP", "⚙️", self.channel_form(), PRIMARY)),
         ):
@@ -165,8 +166,8 @@ class AdminBank:
                    lambda j: self.staff_accounts(j, faction=faction))
         await present(i, card, edit=True)
 
-    def adjust_form(self, add):
-        title = "Crédito administrativo" if add else "Débito administrativo"
+    def debit_form(self):
+        title = "Débito administrativo"
 
         async def prepare(i, fields):
             amount, reason = cents(fields["valor"]), fields["motivo"]
@@ -186,14 +187,14 @@ class AdminBank:
                 current = company_for(e, key) if company else account_by_number(e, target)[1]
                 if company and company_status(current) in {"interditada", "suspensa"}:
                     raise CharacterError("Empresa indisponível para movimentação.")
-                (credit if add else debit)(current, amount)
+                debit(current, amount)
                 reference = {"empresa": key} if company else {"conta": str(current["numero"])}
-                return ledger(e, "credito_admin" if add else "debito_admin", str(current["owner"]) if company else key,
-                              amount if add else -amount, **reference, admin=str(actor.user.id), motivo=reason)
+                return ledger(e, "debito_admin", str(current["owner"]) if company else key,
+                              -amount, **reference, admin=str(actor.user.id), motivo=reason)
 
             await self.confirm(i, ADMIN, title, f"**{text_value(name)}** • `{target}` • `{funds(amount)}`\n"
                                f"**Motivo:** {text_value(reason, 250)}", adjust, roles=ECON_ADMIN,
-                               back=self.staff, destructive=not add)
+                               back=self.staff, destructive=True)
         return self.form(title, (("conta", "Conta pessoal ou ID da empresa", 35, 1),
                                  ("valor", "Valor em R$", 25, 1), ("motivo", "Justificativa", 250, 5)), prepare, roles=ECON_ADMIN)
 
@@ -235,59 +236,6 @@ class AdminBank:
                                remove, roles=ECON_ADMIN, back=lambda j: self.staff_accounts(j, faction=True),
                                destructive=True, backup="encerramento carteira facção")
         return self.form("Encerrar carteira de facção", (("motivo", "Justificativa", 250, 5),), prepare, roles=ECON_ADMIN)
-
-    def faction_rewards(self):
-        async def prepare(i, fields):
-            data = await self.store.read()
-            e = economy(data)
-            keys = [account_by_number(e, value) for value in re.split(r"[\s,]+", fields["contas"])]
-            total, reason, event_id = cents(fields["valor"]), fields["motivo"], fields["evento"].strip().upper()
-            is_heist = fields["tipo"].casefold() == "assalto"
-            if fields["tipo"].casefold() not in {"evento", "assalto"}:
-                raise CharacterError("Informe evento ou assalto.")
-            owners = [str(owner_and_slot(key)[0]) for key, _ in keys]
-            if not (4 if is_heist else 1) <= len(keys) <= 25 or len(owners) != len(set(owners)) or total < len(keys):
-                raise CharacterError("Informe contas de 1 a 25 membros distintos. Assaltos RP exigem pelo menos quatro.")
-            numbers = [str(a["numero"]) for _, a in keys]
-            shares, remainder = divmod(total, len(keys))
-
-            async def roles_check(actor):
-                for uid in owners:
-                    if str(FACTION) not in await self.member_roles(actor.guild, uid, required=True):
-                        raise CharacterError(f"O membro {uid} não possui o cargo de facção.")
-
-            await roles_check(i)
-
-            def grant(actor, state):
-                e = economy(state)
-                if any(str(r.get("referencia", "")).upper() == event_id for r in e["eventosRp"].values()):
-                    raise CharacterError("Esse evento RP já foi remunerado.")
-                code = identifier("EVT")
-                registered = []
-                for index, number in enumerate(numbers):
-                    key, a = account_by_number(e, number)
-                    rg = state["rgs"].get(key)
-                    amount = shares + int(index < remainder)
-                    if not eligible(rg) or str(rg["numero"]) != str(a["rg"]) or locked(a):
-                        raise CharacterError("Um participante perdeu acesso à conta selecionada.")
-                    a["sujo"] = integer(a.get("sujo", 0) + amount, 1, MAX_BALANCE)
-                    a.pop("carteiraFaccaoRemovidaEm", None)
-                    a["carteiraFaccaoAtivadaEm"] = timestamp()
-                    tx = ledger(e, "assalto" if is_heist else "evento_faccao", key, amount, conta=number,
-                                evento=code, admin=str(actor.user.id), motivo=reason, moeda="suja")
-                    registered.append(tx["id"])
-                e["eventosRp"][code] = dict(id=code, referencia=event_id, tipo=fields["tipo"].casefold(),
-                                            valor=total, em=timestamp(), participantes=numbers, recibos=registered)
-                return ledger(e, "evento_faccao_staff", str(actor.user.id), total, evento=code, motivo=reason)
-
-            await self.confirm(i, "Facções RP", "Confirmar créditos de evento",
-                               f"Evento `{text_value(event_id)}` • {len(keys)} participantes\n**Total:** `{funds(total)}`",
-                               grant, roles=ECON_ADMIN, back=self.staff, preflight=roles_check)
-        return self.form("Créditos de evento RP", (
-            ("tipo", "Tipo: evento ou assalto", 8, 6), ("evento", "Protocolo do evento aprovado", 45, 3),
-            ("contas", "Números das contas separados por espaço", 600, 1), ("valor", "Valor total em R$", 25, 1),
-            ("motivo", "Justificativa", 250, 5),
-        ), prepare, roles=ECON_ADMIN)
 
     def create_company(self):
         async def prepare(i, fields):

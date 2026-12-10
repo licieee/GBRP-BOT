@@ -18,6 +18,13 @@ usam Components V2, com extratos anexados e avisos privados.
 - `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
   membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
   separados, vinculados a eventos RP, com processamento no MySQL.
+- Em `/painel banco staff`, **Pagar assalto RP** pede o tipo de evento, os
+  perfis do Discord e o valor total. O painel mostra o valor de cada
+  personagem antes da confirmação e gera o protocolo automaticamente. Assaltos
+  exigem ao menos quatro participantes com cargo de facção.
+- Em **Adicionar dinheiro**, escolha os perfis ou uma empresa pelo nome.
+  Créditos para pessoas são divididos em centavos e créditos para empresas
+  entram diretamente no caixa empresarial.
 - `/judicial processos` controla autorizações. A inteligência financeira em `/painel policiais` exige
   autorização vigente, com corporação, conta e período delimitados.
 - `/cassino` oferece partidas gratuitas com pontos separados do patrimônio.
