@@ -27,7 +27,7 @@ class PoliceSession:
             raise CharacterError("Acesso restrito ao policial que abriu este painel.")
         now = monotonic()
         if now - self.touched >= MAX_IDLE:
-            raise CharacterError("Este painel expirou. Abra novamente o comando /policial.")
+            raise CharacterError("Este painel expirou. Abra novamente `/painel policiais`.")
         self.touched = now
         return True
 

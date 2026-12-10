@@ -7,7 +7,7 @@ import discord
 
 from python_bot.cogs.bank_hub import BankHub
 from python_bot.cogs.bank_operations import start_conversion, tick
-from python_bot.cogs.economy import ECON_ADMIN, FACTION
+from python_bot.cogs.economy import ECON_ADMIN, FACTION, PC
 from python_bot.cogs.police import Police, ROLES, police_access, publication_markers, record_for
 from python_bot.cogs.police_views import PoliceSession
 from python_bot.cogs.rg import CharacterError
@@ -67,10 +67,23 @@ class PolicePanelsTests(unittest.IsolatedAsyncioTestCase):
         self.session = PoliceSession(OFFICER, police_access)
 
     async def test_slash_selects_character_and_uses_v2_private_overview(self):
-        i = interaction(message=False)
-        await self.cog.consult.callback(self.cog, i, SimpleNamespace(id=OWNER))
+        entry = interaction(message=False)
+        await self.cog.dashboard(entry)
+        entry.response.send_message.assert_awaited_once()
+        self.assertTrue(entry.response.send_message.await_args.kwargs["ephemeral"])
+        dashboard = output(entry)
+        self.assertEqual(dashboard.to_components()[0]["accent_color"], 0x0759A1)
+        self.assertEqual({item.label for item in dashboard.walk_children() if isinstance(item, discord.ui.Button)}, {
+            "Consultar histórico", "Registrar ocorrência", "Editar registro", "Excluir registro",
+            "Sincronizar publicação", "Procurados e mandados", "Inteligência financeira",
+        })
+        search = interaction()
+        await button(dashboard, "Consultar histórico").callback(search)
+        select = next(item for item in output(search).walk_children() if isinstance(item, discord.ui.UserSelect))
+        select._values = [SimpleNamespace(id=OWNER)]
+        i = interaction()
+        await select.callback(i)
         card = output(i)
-        i.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
         self.assertEqual(card.to_components()[0]["accent_color"], 0x0759A1)
         self.assertIn("Selecione o personagem", texts(card))
         j = interaction()
@@ -87,6 +100,37 @@ class PolicePanelsTests(unittest.IsolatedAsyncioTestCase):
         k = interaction()
         await button(detail, "Documentos").callback(k)
         self.assertIn("Polícia Civil", texts(output(k)))
+
+    async def test_register_includes_all_types_and_finance_keeps_its_roles(self):
+        entry = interaction(message=False)
+        await self.cog.dashboard(entry)
+        search = interaction()
+        await button(output(entry), "Registrar ocorrência").callback(search)
+        select = next(item for item in output(search).walk_children() if isinstance(item, discord.ui.UserSelect))
+        select._values = [SimpleNamespace(id=OWNER)]
+        step = interaction()
+        await select.callback(step)
+        kinds = next(item for item in output(step).walk_children() if isinstance(item, discord.ui.Select))
+        self.assertEqual({opt.value for opt in kinds.options}, {"bo", "multa", "prisao", "mandado", "antecedente", "procurado"})
+        kinds._values = ["multa"]
+        character = interaction()
+        await kinds.callback(character)
+        form = interaction()
+        await button(output(character), "Personagem 1 • Primeiro Personagem").callback(form)
+        self.assertIn("Multa", texts(output(form)))
+
+        bm = interaction(roles={1529988637956112574}, message=False)
+        await self.cog.dashboard(bm)
+        self.assertFalse(any(getattr(item, "label", "") == "Inteligência financeira" for item in output(bm).walk_children()))
+        admin = interaction(roles=ECON_ADMIN, message=False)
+        await self.cog.dashboard(admin)
+        self.assertEqual([item.label for item in output(admin).walk_children() if isinstance(item, discord.ui.Button)],
+                         ["Inteligência financeira"])
+        delegate = SimpleNamespace(police_panel=AsyncMock())
+        self.cog.bot = SimpleNamespace(get_cog=lambda name: delegate if name == "Economy" else None)
+        request = interaction(roles={PC})
+        await button(output(entry), "Inteligência financeira").callback(request)
+        delegate.police_panel.assert_awaited_once_with(request, back=self.cog.dashboard)
 
     async def test_pages_hide_codes_and_reject_cross_character_selection(self):
         data = self.store.state

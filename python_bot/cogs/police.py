@@ -6,7 +6,6 @@ import time
 from uuid import uuid4
 
 import discord
-from discord import app_commands
 from discord.ext import commands, tasks
 
 from ..config import GUILD_ID
@@ -14,9 +13,9 @@ from ..presentation import ACCENTS, display_time, embed_card
 from ..runtime_logging import LoggedModal
 from ..storage import MySQLStorage
 from .bank_ui import BankCard, DANGER, PRIMARY, SUCCESS, navigation, paginate, present, text_value
-from .economy import funds
+from .economy import POLICE_FINANCE_ROLES, funds, in_roles
 from .police_views import PoliceSession, character_documents, document_line, private_error, record_date
-from .rg import CharacterError, SLOTS, mention_character
+from .rg import CharacterError, mention_character
 from .rg_photo import eligible, owner_and_slot, slot_key
 
 log = logging.getLogger(__name__)
@@ -35,6 +34,11 @@ CATEGORIES = {
     "mandados": ("🚨 Mandados e procurados", {"mandado", "procurado"}),
 }
 ACTION_TITLES = {"edit": "Editar registro", "delete": "Excluir registro", "sync": "Sincronizar publicação"}
+PERSON_ACTIONS = (
+    ("consult", "Consultar histórico", "🔎"), ("register", "Registrar ocorrência", "📝"),
+    ("edit", "Editar registro", "✏️"), ("delete", "Excluir registro", "🗄️"),
+    ("sync", "Sincronizar publicação", "🔄"),
+)
 
 
 def police_access(interaction):
@@ -214,11 +218,6 @@ class PoliceDeleteReason(LoggedModal, title="Justificativa da exclusão"):
 
 
 class Police(commands.Cog):
-    policial = app_commands.Group(
-        name="policial", description="Registros policiais do roleplay", guild_ids=[GUILD_ID],
-        default_permissions=discord.Permissions.none(),
-    )
-
     def __init__(self, bot: commands.Bot, store: MySQLStorage):
         self.bot, self.store = bot, store
         self.publish_lock = asyncio.Lock()
@@ -247,56 +246,78 @@ class Police(commands.Cog):
     async def audit(self, interaction, action, record):
         await self.store.update(lambda state: self.add_audit(state, interaction, action, record))
 
-    @policial.command(name="consultar", description="Consulta histórico policial de um RG")
-    @app_commands.choices(personagem=SLOTS)
-    async def consult(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        await self.open_character(interaction, pessoa.id, personagem, "consult")
+    async def dashboard(self, interaction):
+        def allowed(i):
+            return police_access(i) or in_roles(i, POLICE_FINANCE_ROLES)
 
-    @policial.command(name="registrar", description="Registra ocorrência policial")
-    @app_commands.choices(personagem=SLOTS, tipo=[app_commands.Choice(name=name, value=kind) for kind, name in TYPES.items()])
-    async def register(self, interaction: discord.Interaction, pessoa: discord.User, tipo: str, personagem: int | None = None):
-        await self.open_character(interaction, pessoa.id, personagem, "register", kind=tipo)
+        if not allowed(interaction):
+            return await private_error(interaction, "Seu cargo não autoriza o acesso à central policial.")
+        session = PoliceSession(interaction.user.id, allowed)
+        card = session.card(
+            interaction, "🚔 Central de operações policiais",
+            "**Atendimento reservado**\nEscolha uma operação para consultar um cidadão, "
+            "registrar ou acompanhar ocorrências, multas e mandados.",
+        )
+        if police_access(interaction):
+            for action, label, emoji in PERSON_ACTIONS:
+                card.button(label, lambda i, a=action, title=label: self.select_person(i, a, title), emoji=emoji)
+            card.button("Procurados e mandados", self.wanted, emoji="🚨")
+        if in_roles(interaction, POLICE_FINANCE_ROLES):
+            card.button("Inteligência financeira", self.financial, emoji="💳")
+        await present(interaction, card, edit=True)
 
-    @policial.command(name="editar", description="Seleciona um registro policial para editar")
-    @app_commands.choices(personagem=SLOTS)
-    async def edit(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        await self.open_character(interaction, pessoa.id, personagem, "edit")
+    async def select_person(self, interaction, action, title):
+        if not await self.allow(interaction):
+            return
+        session = PoliceSession(interaction.user.id, police_access)
+        card = session.card(interaction, title, "Selecione o membro. Se ele tiver dois RGs aprovados, escolha o personagem na etapa seguinte.")
+        menu = discord.ui.UserSelect(placeholder="Selecione o membro")
 
-    @policial.command(name="excluir", description="Seleciona um registro policial para excluir")
-    @app_commands.choices(personagem=SLOTS)
-    async def delete(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        await self.open_character(interaction, pessoa.id, personagem, "delete")
+        async def back(i):
+            await self.select_person(i, action, title)
 
-    @policial.command(name="sincronizar", description="Sincroniza publicação de multa ou prisão")
-    @app_commands.choices(personagem=SLOTS)
-    async def synchronize(self, interaction: discord.Interaction, pessoa: discord.User, personagem: int | None = None):
-        await self.open_character(interaction, pessoa.id, personagem, "sync")
+        async def pick(i):
+            session.check(i)
+            owner = menu.values[0].id
+            if action != "register":
+                return await self.choose_character(i, session, owner, action, back=back)
 
-    @policial.command(name="procurados", description="Lista procurados e mandados ativos")
+            async def show_types(j):
+                select_type = session.card(j, "📝 Selecione o tipo de registro", f"**Titular** <@{owner}>")
+                select_type.select(
+                    [(key, label, None) for key, label in TYPES.items()],
+                    lambda k, kind: self.choose_character(k, session, owner, action, kind=kind, back=show_types),
+                    placeholder="Selecione o tipo de registro",
+                )
+                select_type.button("Voltar", back, emoji="↩️")
+                await present(j, select_type, edit=True)
+
+            await show_types(i)
+
+        menu.callback = pick
+        card.add_controls(menu, separate=True)
+        card.button("Voltar ao painel", self.dashboard, emoji="↩️")
+        await present(interaction, card, edit=True)
+
     async def wanted(self, interaction: discord.Interaction):
         if not await self.allow(interaction):
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer()
         await self.audit(interaction, "Consulta de procurados", {})
-        await self.wanted_page(interaction, PoliceSession(interaction.user.id, police_access))
+        await self.wanted_page(interaction, PoliceSession(interaction.user.id, police_access), back=self.dashboard)
 
-    @policial.command(name="financeiro", description="Comunicados e extratos autorizados PC/PF")
     async def financial(self, interaction: discord.Interaction):
         cog = self.bot.get_cog("Economy")
         if not cog:
             log.error("Inteligência financeira indisponível: cog Economy não carregado.")
             return await interaction.response.send_message("Central financeira indisponível.", ephemeral=True)
-        await cog.police_panel(interaction)
+        await interaction.response.defer()
+        await cog.police_panel(interaction, back=self.dashboard)
 
-    async def open_character(self, interaction, owner, slot, action, *, kind=None):
-        if not await self.allow(interaction):
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        session = PoliceSession(interaction.user.id, police_access)
-        await self.choose_character(interaction, session, owner, action, slot=slot, kind=kind)
-
-    async def choose_character(self, i, session, owner, action, *, slot=None, kind=None):
+    async def choose_character(self, i, session, owner, action, *, slot=None, kind=None, back=None):
         session.check(i)
+        if not i.response.is_done():
+            await i.response.defer()
         state = await self.store.read()
         choices = [(num, slot_key(owner, num)) for num in (1, 2) if slot is None or slot == num]
         profiles = [(num, key, state["rgs"][key]) for num, key in choices if eligible(state["rgs"].get(key))]
@@ -308,13 +329,13 @@ class Police(commands.Cog):
                 current = await self.store.read()
                 character_rg(current, selected_key, number)
                 await self.audit(j, "Consulta de histórico policial", {"uid": selected_key})
-                return await self.overview(j, session, selected_key, number, switch if has_alternative else None)
+                return await self.overview(j, session, selected_key, number, switch if has_alternative else None, back=back)
             if action == "register":
-                return await self.register_panel(j, session, selected_key, number, kind, switch if has_alternative else None)
-            await self.record_list(j, session, selected_key, number, action, 0, switch if has_alternative else None)
+                return await self.register_panel(j, session, selected_key, number, kind, switch if has_alternative else back)
+            await self.record_list(j, session, selected_key, number, action, 0, switch if has_alternative else back)
 
         async def switch(j):
-            await self.choose_character(j, session, owner, action, kind=kind)
+            await self.choose_character(j, session, owner, action, kind=kind, back=back)
 
         has_alternative = all(eligible(state["rgs"].get(slot_key(owner, n))) for n in (1, 2))
         if len(profiles) == 1:
@@ -327,9 +348,11 @@ class Police(commands.Cog):
             label = f"Personagem {num} • {text_value(rg.get('nome') or 'Cidadão', 55)}"
             card.button(label, lambda j, k=key, r=rg: pick(j, k, r), style=PRIMARY, emoji="🪪")
         card.button("Atualizar", switch, emoji="🔄")
+        if back:
+            card.button("Voltar", back, emoji="↩️")
         await present(i, card, edit=True)
 
-    async def overview(self, i, session, key, number, switch=None):
+    async def overview(self, i, session, key, number, switch=None, *, back=None):
         session.check(i)
         state = await self.store.read()
         rg = character_rg(state, key, number)
@@ -351,16 +374,18 @@ class Police(commands.Cog):
             f"## Documentos\n{reports}"
         ))
 
-        async def back(j):
-            await self.overview(j, session, key, number, switch)
+        async def refresh(j):
+            await self.overview(j, session, key, number, switch, back=back)
 
         for action, label, icon in (("ocorrencias", "Ocorrências", "📋"), ("antecedentes", "Antecedentes", "⚖️"),
                                      ("multas", "Multas", "💵"), ("mandados", "Mandados", "🚨")):
-            card.button(label, lambda j, a=action: self.record_list(j, session, key, number, a, 0, back), emoji=icon)
-        card.button("Documentos", lambda j: self.documents(j, session, key, number, 0, back), emoji="🪪")
-        card.button("Atualizar", back, emoji="🔄")
+            card.button(label, lambda j, a=action: self.record_list(j, session, key, number, a, 0, refresh), emoji=icon)
+        card.button("Documentos", lambda j: self.documents(j, session, key, number, 0, refresh), emoji="🪪")
+        card.button("Atualizar", refresh, emoji="🔄")
         if switch:
             card.button("Trocar personagem", switch, emoji="👥")
+        if back:
+            card.button("Voltar", back, emoji="↩️")
         await present(i, card, edit=True)
 
     async def documents(self, i, session, key, number, page, back):
@@ -450,7 +475,7 @@ class Police(commands.Cog):
         card.button("Voltar", back, emoji="↩️")
         await present(i, card, edit=True)
 
-    async def wanted_page(self, i, session, page=0):
+    async def wanted_page(self, i, session, page=0, *, back=None):
         session.check(i)
         state = await self.store.read()
         rows = []
@@ -474,12 +499,12 @@ class Police(commands.Cog):
             row, _ = record_for(await self.store.read(), code, target=(str(chosen["uid"]), str(chosen["rg_numero"])))
             if row.get("situacao") != "ativo":
                 raise CharacterError("Este registro já foi encerrado. Atualize a lista.")
-            await self.record_detail(j, session, row, lambda k: self.wanted_page(k, session, page))
+            await self.record_detail(j, session, row, lambda k: self.wanted_page(k, session, page, back=back))
 
         if current:
             card.select([(row["id"], f"{text_value(rg.get('nome') or 'Cidadão', 45)} • {TYPES[row['tipo']]}",
                           record_option(row)[1]) for row, rg in current], select, placeholder="Consultar registro ativo")
-        navigation(card, lambda j, p: self.wanted_page(j, session, p), page=page, last=last)
+        navigation(card, lambda j, p: self.wanted_page(j, session, p, back=back), back, page=page, last=last)
         await present(i, card, edit=True)
 
     async def review_change(self, i, session, key, number, kind, values, existing, back, *, reason=None):
@@ -568,7 +593,7 @@ class Police(commands.Cog):
             if reason and row["tipo"] in PUBLIC_CHANNELS:
                 note = "A publicação vinculada será removida do canal pela fila policial."
             elif not reason and not synced:
-                note = "A publicação está pendente. Use /policial sincronizar para tentar de novo."
+                note = "A publicação está pendente. Use **Sincronizar publicação** no `/painel policiais` para tentar novamente."
             result = session.card(i, "Registro excluído" if reason else "✅ Registro salvo", note)
         if back:
             result.button("Voltar", back, emoji="↩️")

@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
@@ -14,10 +14,8 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             ("atualizar", "rg"), ("painel", "whitelist"), ("ssu", "on"),
             ("ssu", "off"), ("votacao", "manual"), ("votacao", "cancelar"), ("sessao",),
             ("funcional",), ("rg",), ("rg-editar",), ("rg-apagar",), ("rg-verificar",), ("painel-rg",), ("historico",),
-            ("policial", "consultar"), ("policial", "editar"), ("policial", "excluir"),
-            ("policial", "procurados"), ("policial", "registrar"), ("policial", "sincronizar"),
             ("banco", "consultar"), ("cassino",), ("comunicado", "criar"), ("empresa", "banco"),
-            ("faccao", "consultar"), ("policial", "financeiro"),
+            ("faccao", "consultar"), ("painel", "policiais"),
             ("judicial", "bloquear-conta"), ("judicial", "desbloquear-conta"), ("judicial", "processos"),
             ("painel", "adm"), ("painel", "banco", "staff"), ("painel", "documentos"),
             ("painel", "punicao"), ("painel", "ticket"),
@@ -34,6 +32,48 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_loads_and_syncs_python_cogs(self):
         await self.check_startup([], {path[0] for path in python_command_keys()})
+
+    async def test_old_police_group_is_removed_only_after_the_new_panel_is_published(self):
+        sub = SimpleNamespace(name="consultar", type=discord.AppCommandOptionType.subcommand, options=[])
+        group = SimpleNamespace(name="policial", type=discord.AppCommandType.chat_input,
+                                options=[sub], delete=AsyncMock())
+        store = AsyncMock()
+        store.read.return_value = {"rgs": {}}
+        actions = []
+
+        async def publish(_, __, payload):
+            if payload["name"] == "painel":
+                self.assertIn("policiais", {option["name"] for option in payload["options"]})
+                actions.append("publish")
+
+        async def retire():
+            actions.append("delete")
+
+        group.delete.side_effect = retire
+        async with GBRPBot(store) as bot:
+            with patch.object(bot.tree, "fetch_commands", AsyncMock(return_value=[group])), patch.object(
+                bot.http, "upsert_guild_command", AsyncMock(side_effect=publish),
+            ):
+                await bot.setup_hook()
+        self.assertEqual(actions, ["publish", "delete"])
+
+    async def test_old_police_group_survives_new_panel_sync_failure(self):
+        sub = SimpleNamespace(name="consultar", type=discord.AppCommandOptionType.subcommand, options=[])
+        group = SimpleNamespace(name="policial", type=discord.AppCommandType.chat_input,
+                                options=[sub], delete=AsyncMock())
+        store = AsyncMock()
+        store.read.return_value = {"rgs": {}}
+
+        async def publish(_, __, payload):
+            if payload["name"] == "painel":
+                raise discord.HTTPException(Mock(status=503), "Discord indisponível")
+
+        async with GBRPBot(store) as bot:
+            with patch.object(bot.tree, "fetch_commands", AsyncMock(return_value=[group])), patch.object(
+                bot.http, "upsert_guild_command", AsyncMock(side_effect=publish),
+            ), self.assertLogs("GBRP.Bot", level="ERROR"):
+                await bot.setup_hook()
+        group.delete.assert_not_awaited()
 
     async def test_unported_command_gets_ephemeral_reply(self):
         bot = GBRPBot(None)

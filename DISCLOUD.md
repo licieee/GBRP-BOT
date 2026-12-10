@@ -18,7 +18,7 @@ usam Components V2, com extratos anexados e avisos privados.
 - `/empresa banco` reúne as empresas autorizadas. Proprietários gerenciam
   membros, PIX e pedidos de dividendos. `/faccao consultar` usa créditos
   separados, vinculados a eventos RP, com processamento no MySQL.
-- `/judicial processos` controla autorizações. `/policial financeiro` exige
+- `/judicial processos` controla autorizações. A inteligência financeira em `/painel policiais` exige
   autorização vigente, com corporação, conta e período delimitados.
 - `/cassino` oferece partidas gratuitas com pontos separados do patrimônio.
   O painel administrativo controla a disponibilidade do cassino e dos jogos.
@@ -96,10 +96,11 @@ de execução, caso ainda não exista um estado ativo.
 
 ## Polícia e carteiras de facção
 
-Use `/policial consultar pessoa:@membro` para abrir o painel privado
-com ocorrências, multas, mandados, prisões e documentos do personagem.
-Editar, excluir e sincronizar usam a mesma seleção de membro e
-personagem. Os seletores mostram o tipo, a data e o motivo do registro.
+Use `/painel policiais` para abrir a central privada em Components V2.
+O painel reúne histórico, registro, edição, exclusão, sincronização de
+publicações, procurados e inteligência financeira. Nas operações por
+cidadão, selecione o membro e o RG. Os seletores mostram o tipo, a data
+e o motivo do registro.
 A exclusão exige justificativa e confirmação. As permissões policiais
 e autorizações financeiras permanecem vinculadas aos cargos configurados.
 
