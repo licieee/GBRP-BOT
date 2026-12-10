@@ -3,6 +3,7 @@
 import discord
 
 from ..config import GUILD_ID
+from ..panel_ui import panel_intro
 from ..presentation import embed_card
 from ..runtime_logging import interaction_failure
 from .rg import CharacterError
@@ -32,7 +33,8 @@ class BankCard(discord.ui.LayoutView):
         self.add_item(self.container)
         self.character_count = 0
         self.add_text(f"# {template.title}")
-        self.add_text(template.description)
+        label, _ = panel_intro(template.description)
+        self.add_text(label)
         if body:
             self.container.add_item(discord.ui.Separator())
             sections = body.split("\n\n## ", 5)
@@ -45,7 +47,7 @@ class BankCard(discord.ui.LayoutView):
         self.footer = discord.ui.TextDisplay(f"-# {template.footer.text}")
         self.container.add_item(self.footer)
         self.row = None
-        self.has_controls = False
+        self.actions = None
 
     def add_text(self, content):
         self.character_count += len(content)
@@ -54,19 +56,23 @@ class BankCard(discord.ui.LayoutView):
         self.container.add_item(discord.ui.TextDisplay(content))
 
     def add_controls(self, control, *, separate=False):
+        if self.actions is None:
+            self.action_group("Operações disponíveis")
         if separate or self.row is None or len(self.row.children) == 5:
             self.row = discord.ui.ActionRow()
-            self.container.remove_item(self.footer)
-            if not self.has_controls:
-                self.container.add_item(discord.ui.Separator())
-                self.has_controls = True
-            self.container.add_item(self.row)
-            self.container.add_item(self.footer)
+            self.actions.add_item(self.row)
         self.row.add_item(control)
         if separate:
             self.row = None
         if self.total_children_count > 40:
             raise ValueError("O cartão financeiro excede o limite de componentes.")
+
+    def action_group(self, title):
+        if self.actions is None:
+            self.actions = discord.ui.Container(accent_colour=self.container.accent_colour)
+            self.add_item(self.actions)
+        self.actions.add_item(discord.ui.TextDisplay(f"### {title}"))
+        self.row = None
 
     def button(self, label, action, *, emoji=None, style=SECONDARY, disabled=False):
         button = discord.ui.Button(label=label, emoji=emoji, style=style, disabled=disabled)

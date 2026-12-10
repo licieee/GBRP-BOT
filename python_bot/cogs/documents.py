@@ -322,6 +322,8 @@ class Documents(commands.Cog):
                 card.add_field(name=label, value=str(sum(
                     item.get("tipo") == kind and document_status(item) == "ativo" for item in rows.values()
                 )))
+        card.add_field(name="🗂️ Registro e manutenção",
+                       value="Emita um porte para um RG aprovado ou consulte o documento pelo seu protocolo.", inline=False)
         view = OwnedView(interaction.user.id)
         for label, callback in (("Emitir porte", self.open_issue_form), ("Gerenciar documento", self.open_manage_form)):
             button = discord.ui.Button(label=label)

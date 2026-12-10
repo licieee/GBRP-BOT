@@ -828,6 +828,11 @@ class Tickets(commands.Cog):
                         key=lambda row: int(row["id"]), reverse=True)
         for name, state in (("Abertos", "open"), ("Encerrando", "closing"), ("Encerrados", "closed")):
             card.add_field(name=name, value=str(sum(row["state"] == state for row in entries)))
+        if active:
+            card.add_field(name="📋 Abertos por categoria", value="\n".join(
+                f"{label} · **{sum(row.get('cat') == kind for row in active)}**"
+                for kind, label in CATEGORIES.items()
+            ), inline=False)
         view = TicketDashboard(self, interaction.user.id, card, active)
         await send_panel(interaction, view.card(), view)
 
