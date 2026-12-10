@@ -8,13 +8,17 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from ..config import GUILD_ID
+from ..config import GUILD_ID, STAFF_ROLES
 from ..presentation import ACCENTS, embed_card
-from ..runtime_logging import LoggedView
+from ..runtime_logging import LOG, LoggedView
 from ..storage import MySQLStorage
-from .rg import GUILD, SLOTS
+from .economy import ECON_ADMIN, PF, Form, OwnedView, in_roles
+from .rg import CharacterError, GUILD, SLOTS
 from .rg_photo import eligible, owner_and_slot, slot_key, timestamp
+from .whitelist import respond
 
+DOCUMENT_ADMIN_ROLES = STAFF_ROLES | ECON_ADMIN
+PERMIT_ROLES = DOCUMENT_ADMIN_ROLES | {PF}
 HIGH_COMMAND = 1531391318914240664
 INSTITUTIONS = {
     "PC": (1529990606506692678, 'Polícia Civil (PCRS)', None),
@@ -306,11 +310,8 @@ class Documents(commands.Cog):
         await interaction.edit_original_response(embed=view.current(), view=view if view.children else None)
 
     async def dashboard(self, interaction):
-        from .announcements import ADMIN_ROLES
-        from .economy import ECON_ADMIN, PF, OwnedView, in_roles
-        from .whitelist import respond
-        admin = in_roles(interaction, ADMIN_ROLES | ECON_ADMIN)
-        if not admin and not in_roles(interaction, {PF}):
+        admin = in_roles(interaction, DOCUMENT_ADMIN_ROLES)
+        if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para administrar documentos.")
         rows = (await self.store.read()).get("documentos", {})
         card = embed_card(section="Registro institucional", title="🪪 Central de documentos",
@@ -328,15 +329,11 @@ class Documents(commands.Cog):
         await interaction.response.send_message(embed=card, view=view, ephemeral=True)
 
     async def open_issue_form(self, interaction):
-        from .announcements import ADMIN_ROLES
-        from .economy import ECON_ADMIN, PF, Form, in_roles
-        from .rg import CharacterError
-        if not in_roles(interaction, ADMIN_ROLES | ECON_ADMIN | {PF}):
-            from .whitelist import respond
+        if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para emitir porte de RP.")
 
         async def issue(i, fields):
-            if not in_roles(i, ADMIN_ROLES | ECON_ADMIN | {PF}):
+            if not in_roles(i, PERMIT_ROLES):
                 raise CharacterError("Sem autorização para emitir porte de RP.")
             raw = fields["titular"].split()
             if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in {"1", "2"}:
@@ -375,11 +372,7 @@ class Documents(commands.Cog):
         ), issue))
 
     async def open_manage_form(self, interaction):
-        from .announcements import ADMIN_ROLES
-        from .economy import ECON_ADMIN, PF, Form, in_roles
-        from .rg import CharacterError
-        if not in_roles(interaction, ADMIN_ROLES | ECON_ADMIN | {PF}):
-            from .whitelist import respond
+        if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para alterar documentos.")
 
         async def manage(i, fields):
@@ -396,7 +389,7 @@ class Documents(commands.Cog):
                     raise CharacterError("Documento não encontrado.")
                 kind = row.get("tipo")
                 if (kind != "porte" and (kind != "funcional" or not row.get("v41Instituicao"))
-                    or not in_roles(i, ADMIN_ROLES | ECON_ADMIN | ({PF} if kind == "porte" else set()))):
+                    or not in_roles(i, PERMIT_ROLES if kind == "porte" else DOCUMENT_ADMIN_ROLES)):
                     raise CharacterError("Documento histórico ou sem autorização.")
                 rg = data["rgs"].get(str(row["uid"]))
                 if not eligible(rg) or rg["numero"] != row["rg"]:
@@ -439,7 +432,6 @@ class Documents(commands.Cog):
         ), manage))
 
     async def audit_change(self, interaction, row, action):
-        from .runtime_logging import LOG
         LOG.info("[DOCUMENTOS] %s | protocolo=%s | autor=%s", action, row["id"], interaction.user.id)
         if police := self.bot.get_cog("Police"):
             await police.audit(interaction, f"Documento RP • {action}", {"uid": row["uid"], "id": row["id"]})

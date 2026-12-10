@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
@@ -16,7 +16,7 @@ from python_bot.cogs.bank_operations import (
     request_dividend, start_conversion, tick,
 )
 from python_bot.cogs.casino import begin
-from python_bot.cogs.economy import ECON_ADMIN, ZONE, bank_history, economy, open_account, perform_pix
+from python_bot.cogs.economy import ECON_ADMIN, FACTION, ZONE, bank_history, economy, open_account, perform_pix
 from python_bot.cogs.rg import CharacterError
 from python_bot.cogs.rg_photo import slot_key, timestamp
 from python_bot.config import GUILD_ID
@@ -222,3 +222,49 @@ class BankViews(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(button.callback(left), button.callback(right))
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.store.state["economia"]["confirmacoesPython"], {"1": "TX-1234"})
+
+    async def test_faction_event_confirmation_registers_credits_and_rejects_a_repeated_event(self):
+        self.hub.member_roles = AsyncMock(return_value={str(FACTION)})
+        admin = self.interaction(id=101, roles=ECON_ADMIN)
+        admin.guild = SimpleNamespace(id=GUILD_ID)
+        await self.hub.faction_rewards()(admin)
+        modal = admin.response.send_modal.await_args.args[0]
+        other_number = self.store.state["economia"]["contas"][B]["numero"]
+        fields = {
+            "tipo": "evento", "evento": "teste-evento", "valor": "3,01",
+            "contas": f"{self.number} {other_number}", "motivo": "Teste de evento RP",
+        }
+        await modal.callback(admin, fields)
+        button = next(c for c in self.view(admin).walk_children() if getattr(c, "label", None) == "Confirmar")
+        await button.callback(admin)
+        e = self.store.state["economia"]
+        self.assertEqual([e["contas"][uid]["sujo"] for uid in (A, B)], [151, 150])
+        event, = e["eventosRp"].values()
+        self.assertTrue(event["id"].startswith("EVT-"))
+        self.assertEqual(event["referencia"], "TESTE-EVENTO")
+        self.assertEqual(len(event["recibos"]), 2)
+        self.assertEqual(e["movimentos"][-1]["evento"], event["id"])
+        retry = self.interaction(id=102, roles=ECON_ADMIN)
+        retry.guild = admin.guild
+        await modal.callback(retry, fields)
+        repeated = next(c for c in self.view(retry).walk_children() if getattr(c, "label", None) == "Confirmar")
+        await repeated.callback(retry)
+        self.assertEqual(len(self.store.state["economia"]["eventosRp"]), 1)
+        self.assertEqual(self.store.state["economia"]["contas"][A]["sujo"], 151)
+
+    async def test_pix_stays_in_recipient_statement_when_discord_refuses_the_dm(self):
+        receipt = await self.store.update(lambda state: perform_pix(
+            state, A, self.number, state["economia"]["contas"][B]["pix"], 1500, "one", "Teste de PIX",
+        ))
+        recipient = SimpleNamespace(send=AsyncMock())
+        self.hub.bot = SimpleNamespace(get_user=lambda _: recipient)
+        for code in (50278, 50007):
+            with self.subTest(code=code):
+                recipient.send.side_effect = discord.Forbidden(Mock(status=403), {"code": code, "message": "DM blocked"})
+                with self.assertLogs("GBRP", level="INFO") as logs:
+                    await self.hub.notify(OTHER, "PIX recebido", receipt)
+                self.assertEqual(logs.records[0].levelname, "INFO")
+                self.assertIsNone(logs.records[0].exc_info)
+                self.assertIn(str(code), logs.output[0])
+        history = bank_history(self.store.state["economia"], B)
+        self.assertTrue(any(row.get("ref") == receipt["id"] for row in history))

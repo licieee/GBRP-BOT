@@ -21,6 +21,8 @@ from .economy import (
 from .rg import CharacterError
 from .rg_photo import owner_and_slot, timestamp
 
+DM_REJECTIONS = {50007: "DM indisponível para o usuário", 50278: "usuário sem servidor em comum com o bot"}
+
 
 def initialize(state):
     e = economy(state)
@@ -171,7 +173,13 @@ class BankHub(PersonalBank, OrganizationBank, AdminBank):
         with log_discord_failure(LOG, f"[ECONOMIA] Notificação Discord do recibo {receipt['id']} não entregue."):
             person = self.bot.get_user(int(uid)) or await self.bot.fetch_user(int(uid))
             body = f"**Valor** `{funds(abs(receipt['valor']))}`\n**Recibo** `{receipt['id']}`"
-            await person.send(view=BankCard(None, "Banrisul RP", title, body), allowed_mentions=NO_MENTIONS)
+            try:
+                await person.send(view=BankCard(None, "Banrisul RP", title, body), allowed_mentions=NO_MENTIONS)
+            except discord.Forbidden as error:
+                if error.code not in DM_REJECTIONS:
+                    raise
+                LOG.info("[ECONOMIA] DM do recibo %s indisponível | Discord %s | %s.",
+                         receipt["id"], error.code, DM_REJECTIONS[error.code])
 
     async def audit_receipt(self, actor, receipt):
         uid = receipt.get("uid")

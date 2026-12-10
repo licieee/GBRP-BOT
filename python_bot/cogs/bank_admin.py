@@ -8,7 +8,10 @@ from .bank_operations import (
     has_dividends, list_asset, pay_salary, register_company, salary_cycle,
 )
 from .bank_ui import DANGER, PRIMARY, SUCCESS, navigation, notice, paginate, present, text_value
-from .economy import ECON_ADMIN, FACTION, MAX_BALANCE, available, cents, company_status, credit, debit, economy, funds, in_roles, ledger, locked, statement_file
+from .economy import (
+    ECON_ADMIN, FACTION, MAX_BALANCE, available, cents, company_status, credit, debit, economy,
+    funds, identifier, in_roles, ledger, locked, statement_file,
+)
 from .rg import CharacterError, mention_character
 from .rg_photo import eligible, owner_and_slot, timestamp
 from ..presentation import display_time
