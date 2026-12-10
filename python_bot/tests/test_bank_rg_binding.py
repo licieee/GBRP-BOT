@@ -69,4 +69,4 @@ class BankRGBindingTests(unittest.IsolatedAsyncioTestCase):
             await access.callback(i)
         panels = i.edit_original_response.await_args_list
         self.assertEqual(len(panels), 2)
-        self.assertIn("🏦 Conta digital", str(panels[-1].kwargs["view"].to_components()))
+        self.assertIn("🏦 BANRISUL RP", str(panels[-1].kwargs["view"].to_components()))

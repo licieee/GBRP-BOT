@@ -52,9 +52,9 @@ class OrganizationBank:
         rows, page, last = paginate(entries, page)
         lines = [f"**{text_value(c['nome'])}** • `{k}`\n-# {company_status(c).capitalize()} • "
                  f"{company_access(c, str(i.user.id)) or 'Administração'}" for k, c in rows]
-        card = self.card(i, "Empresas RP", "🏢 Central empresarial",
+        card = self.card(i, "Empresas RP", "🏢 BANRISUL RP | Central Empresarial",
                          ("\n".join(lines) or "Nenhuma empresa autorizada.") + f"\n-# Página {page+1}/{last+1}",
-                         roles=ECON_ADMIN | {ENTREPRENEUR})
+                         roles=ECON_ADMIN | {ENTREPRENEUR}, colour=0x125C91)
         if rows:
             card.select([(k, c["nome"], k) for k, c in rows], self.company)
         if in_roles(i, ECON_ADMIN):
@@ -216,14 +216,14 @@ class OrganizationBank:
             row = active[-1]
             progress = (f"**{FACTION_STATUS.get(row['status'], 'Em andamento')}** • "
                         f"`{funds(row.get('creditado') or 0)}` de `{funds(row['liquido'])}` creditados.")
-        card = self.card(i, "Facções RP", "🎭 Facções RP | Central Financeira", (
-            f"-# Área privada • Personagem {slot}\n"
-            f"**Personagem** {text_value(a.get('nome') or 'Cidadão')}\n"
-            f"**Dinheiro sujo RP disponível** `{funds(a.get('sujo') or 0)}`\n"
+        card = self.card(i, "Facções RP", "🎭 Carteira de facção", (
+            f"-# Gramado Brasil Roleplay • Área privada\n\n"
+            f"**Personagem {slot}** • {text_value(a.get('nome') or 'Cidadão')}\n\n## Carteira RP\n"
+            f"**Saldo disponível** `{funds(a.get('sujo') or 0)}`\n"
             f"**Saldo limpo disponível no Banrisul** `{funds(available(a))}`\n"
             f"**Situação** {'Suspensa no RP' if suspended else 'Bloqueada judicialmente' if locked(a) else 'Ativa'}\n\n"
-            f"## Operações financeiras RP\n{progress}"
-        ), roles={FACTION})
+            f"## Processamentos financeiros RP\n{progress}"
+        ), roles={FACTION}, colour=0x0759A1, footer="Gramado Brasil Roleplay • Carteira privada")
 
         async def home(j):
             await self.faction(j, key, number)
@@ -268,7 +268,7 @@ class OrganizationBank:
                     raise CharacterError("Já existe uma operação em andamento. Atualize seu painel.")
                 await form(j)
 
-            card.button("Nova operação", open_form, emoji="💸", style=PRIMARY, disabled=blocked)
+            card.button("Lavagem RP", open_form, emoji="💸", style=SUCCESS, disabled=blocked)
 
         async def instructions(j):
             self.check_faction_account(j, await self.store.read(), key, number)

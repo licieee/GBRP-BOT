@@ -20,7 +20,6 @@ from python_bot.cogs.rg import RG
 from python_bot.cogs.rg_photo import RGPhoto
 from python_bot.cogs.rg_reminders import RGReminders
 from python_bot.cogs.session import Session
-from python_bot.cogs.ssu import SSU
 from python_bot.cogs.tickets import Tickets, SUPPORT
 from python_bot.cogs.whitelist import Whitelist
 from python_bot.config import DatabaseSettings, GUILD_ID
@@ -29,10 +28,14 @@ from python_bot.presentation import COMMUNITY
 from python_bot.runtime_logging import configure_logging, console_block, install_asyncio_logger, interaction_failure
 
 GUILD = discord.Object(id=GUILD_ID)
-COGS = (RG, RGPhoto, RGReminders, SSU, Session, ImageReader, Whitelist, Police, Discipline, Documents, FunctionalPublications, Economy, Casino, Announcements, Tickets, Panels)
+COGS = (RG, RGPhoto, RGReminders, Session, ImageReader, Whitelist, Police, Discipline, Documents, FunctionalPublications, Economy, Casino, Announcements, Tickets, Panels)
 log = logging.getLogger("GBRP.Bot")
-OLD_POLICE_ROUTES = {
-    ("policial", name) for name in ("consultar", "registrar", "editar", "excluir", "financeiro", "procurados", "sincronizar")
+REPLACED_GROUPS = {
+    "policial": (("painel", "policiais"), frozenset(
+        (("policial", name) for name in ("consultar", "registrar", "editar", "excluir", "financeiro", "procurados", "sincronizar"))
+    )),
+    "ssu": (("sessao",), {("ssu", "on"), ("ssu", "off")}),
+    "votacao": (("sessao",), {("votacao", "manual"), ("votacao", "cancelar")}),
 }
 
 
@@ -121,14 +124,16 @@ class GBRPBot(commands.Bot):
         available = {path for command in local for path in command_paths(command)}
         remote = await self.tree.fetch_commands(guild=GUILD)
         active = registered_command_keys(remote)
-        old_police = next((
-            command for command in remote if command.name == "policial"
-            and command.type is discord.AppCommandType.chat_input
-            and registered_command_keys([command]) <= OLD_POLICE_ROUTES
-        ), None)
+        replacements = []
         missing = active - available
-        if old_police is not None and "Police" in self.cogs:
-            missing -= OLD_POLICE_ROUTES
+        for command in remote:
+            if command.type != discord.AppCommandType.chat_input or command.name not in REPLACED_GROUPS:
+                continue
+            replacement, expected = REPLACED_GROUPS[command.name]
+            paths = registered_command_keys([command])
+            if replacement in available and paths <= expected:
+                replacements.append((command, replacement, paths))
+                missing -= paths
         protected_groups = {path[0] for path in missing}
         if missing:
             names = ", ".join("/" + " ".join(command) for command in sorted(missing))
@@ -148,15 +153,18 @@ class GBRPBot(commands.Bot):
                 registered = {path for path in registered if path[0] != command.name}
                 registered.update(paths)
                 synced += 1
-                if old_police is not None and ("painel", "policiais") in paths and "Police" in self.cogs:
+                for old_command, replacement, old_paths in replacements:
+                    if replacement not in paths:
+                        continue
                     try:
-                        await old_police.delete()
+                        await old_command.delete()
                     except discord.NotFound:
                         pass
                     except discord.HTTPException:
-                        log.exception("Falha ao remover o grupo substituído /policial.")
-                    else:
-                        log.info("Grupo /policial substituído por /painel policiais.")
+                        log.exception("Falha ao remover o grupo substituído /%s.", old_command.name)
+                        continue
+                    registered -= old_paths
+                    log.info("Grupo /%s substituído por /%s.", old_command.name, " ".join(replacement))
         self.synced_groups = synced
         self.available_slash = len(available & registered)
         log.info("%d grupos/comandos sincronizados, %d rotas Python registradas.", synced, self.available_slash)

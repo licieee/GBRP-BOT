@@ -239,18 +239,19 @@ class Discipline(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         await self.render(interaction, pessoa.id, 0)
 
-    async def dashboard(self, interaction):
+    async def dashboard(self, interaction, *, edit=False):
         if not management_access(interaction):
             return await respond(interaction, "Acesso disciplinar negado.")
         records = (await self.store.read()).get("disciplina", {}).get("registros", {})
-        card = embed_card(section="Registro disciplinar", title="⚖️ Central de punições",
-                          description="### Situação dos registros\nAcompanhe as punições e consulte o histórico por membro.")
+        card = embed_card(section="Registro disciplinar", title="⚖️ Central de punições", colour=0x285C82,
+                          description="## Visão geral\nAcompanhe as punições e consulte o histórico por membro.")
         for label in ("Ativa", "Arquivada", "Revogada", "Cumprida"):
             card.add_field(name=label, value=str(sum(status(row) == label for row in records.values())))
-        card.add_field(name="📎 Provas e protocolo", value="As provas de novos registros são recebidas na DM do bot. "
+        card.add_field(name="Gerenciamento • Provas e protocolo", value="As provas de novos registros são recebidas na DM do bot. "
                        "Para revogar ou arquivar, use o protocolo exibido no histórico.", inline=False)
         view = DisciplinePanel(self, interaction.user.id, can_apply=disciplinary_access(interaction))
-        await send_panel(interaction, card, view)
+        card.set_footer(text="Gramado Brasil Roleplay • Sistema disciplinar")
+        await send_panel(interaction, card, view, edit=edit)
 
     @commands.Cog.listener()
     async def on_message(self, message):
@@ -797,3 +798,8 @@ class DisciplinePanel(LoggedView):
     @discord.ui.button(label="Arquivar")
     async def archive(self, interaction, _):
         await self.cog.manage_form(interaction, "archive")
+
+
+    @discord.ui.button(label="Atualizar", emoji="🔄")
+    async def refresh(self, interaction, _):
+        await self.cog.dashboard(interaction, edit=True)

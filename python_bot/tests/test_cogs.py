@@ -34,7 +34,7 @@ class MemoryStore:
 class CogTests(unittest.IsolatedAsyncioTestCase):
     def test_existing_command_names_and_vote_formats(self):
         self.assertEqual([cmd.name for cmd in RGPhoto.__cog_app_commands__], ["rg"])
-        self.assertEqual([cmd.name for cmd in SSU.__cog_app_commands__], ["ssu", "votacao"])
+        self.assertFalse(SSU.__cog_app_commands__)
         self.assertEqual(parse_hours("13 17h30, 13:00"), ["13:00", "17:30"])
         self.assertEqual(parse_hours(None), ["13:00", "17:30", "18:30"])
         self.assertIsNone(parse_hours("25:15"))

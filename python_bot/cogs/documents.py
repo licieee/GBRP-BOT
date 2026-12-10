@@ -234,12 +234,12 @@ class FunctionalView(LoggedView):
     @discord.ui.button(label="Anterior", emoji="⬅️", style=discord.ButtonStyle.secondary)
     async def previous(self, interaction, _):
         self.page = max(0, self.page - 1)
-        await interaction.response.edit_message(embed=self.current(), view=self)
+        await send_panel(interaction, self.current(), self, edit=True)
 
     @discord.ui.button(label="Próxima", emoji="➡️", style=discord.ButtonStyle.secondary)
     async def next(self, interaction, _):
         self.page = min(len(self.cards) - 1, self.page + 1)
-        await interaction.response.edit_message(embed=self.current(), view=self)
+        await send_panel(interaction, self.current(), self, edit=True)
 
     async def bind(self, interaction, selection):
         if interaction.user.id != self.owner or interaction.guild_id != GUILD_ID:
@@ -256,7 +256,9 @@ class FunctionalView(LoggedView):
             sync_member(data, self.owner, roles)
             return True
         if await self.cog.store.update(set_binding):
-            await interaction.response.edit_message(content="Identidade funcional vinculada.", embeds=[], view=None)
+            await send_panel(interaction, embed_card(section="Registro institucional",
+                             title="Identidade funcional vinculada",
+                             description="Execute /funcional para ver o documento atualizado."), edit=True)
         else:
             await interaction.response.send_message("Vínculo indisponível. Execute /funcional novamente.", ephemeral=True)
 
@@ -308,15 +310,16 @@ class Documents(commands.Cog):
             for card in cards:
                 card.add_field(name="🔗 Vínculo pendente", value=codes[:1000], inline=False)
         view = FunctionalView(self, owner, interaction.user.id, cards, pending, profiles)
-        await interaction.edit_original_response(embed=view.current(), view=view if view.children else None)
+        await send_panel(interaction, view.current(), view)
 
-    async def dashboard(self, interaction):
+    async def dashboard(self, interaction, *, edit=False):
         admin = in_roles(interaction, DOCUMENT_ADMIN_ROLES)
         if not in_roles(interaction, PERMIT_ROLES):
             return await respond(interaction, "Sem autorização para administrar documentos.")
         rows = (await self.store.read()).get("documentos", {})
-        card = embed_card(section="Registro institucional", title="🪪 Central de documentos",
-                          description="Documentos exclusivamente do RP. Identidades funcionais são emitidas pelo vínculo institucional.")
+        card = embed_card(section="Registro institucional", title="🪪 Central de documentos", colour=0x1F3A70,
+                          description="Identidades funcionais são emitidas pelo vínculo institucional.")
+        card.set_footer(text="Gramado Brasil Roleplay • Documentos exclusivamente RP")
         for kind, label in (("funcional", "Identidades funcionais"), ("porte", "Portes RP")):
             if admin or kind == "porte":
                 card.add_field(name=label, value=str(sum(
@@ -325,11 +328,66 @@ class Documents(commands.Cog):
         card.add_field(name="🗂️ Registro e manutenção",
                        value="Emita um porte para um RG aprovado ou consulte o documento pelo seu protocolo.", inline=False)
         view = OwnedView(interaction.user.id)
-        for label, callback in (("Emitir porte", self.open_issue_form), ("Gerenciar documento", self.open_manage_form)):
-            button = discord.ui.Button(label=label)
+        async def refresh(i):
+            await self.dashboard(i, edit=True)
+
+        for label, emoji, callback in (
+            ("Emitir porte", "🪪", self.open_issue_form),
+            ("Gerenciar documentos", "🗂️", self.open_manage_form),
+            ("Consultar cadastros", "🔎", self.lookup_documents),
+            ("Atualizar", "🔄", refresh),
+        ):
+            button = discord.ui.Button(label=label, emoji=emoji)
             button.callback = callback
             view.add_item(button)
-        await send_panel(interaction, card, view)
+        await send_panel(interaction, card, view, edit=edit)
+
+    async def lookup_documents(self, interaction):
+        if not in_roles(interaction, PERMIT_ROLES):
+            return await respond(interaction, "Sem autorização para consultar documentos.")
+        view = OwnedView(interaction.user.id)
+        user = discord.ui.UserSelect(placeholder="Selecione o titular dos documentos")
+
+        async def choose(i):
+            await self.document_registry(i, user.values[0].id)
+
+        user.callback = choose
+        view.add_item(user)
+        card = embed_card(section="Registro institucional", title="🔎 Consultar cadastros", colour=0x1F3A70,
+                          description="Selecione o membro para consultar os documentos dos seus personagens RP.")
+        await send_panel(interaction, card, view, edit=True)
+
+    async def document_registry(self, interaction, owner, page=0):
+        from .bank_ui import paginate
+
+        if not in_roles(interaction, PERMIT_ROLES):
+            return await respond(interaction, "Sem autorização para consultar documentos.")
+        admin = in_roles(interaction, DOCUMENT_ADMIN_ROLES)
+        state = await self.store.read()
+        keys = {slot_key(owner, slot): slot for slot in (1, 2)}
+        matches = [(str(code), row) for code, row in state.get("documentos", {}).items()
+                   if str(row.get("uid")) in keys and (row.get("tipo") == "porte" or admin)]
+        matches.sort(key=lambda entry: (entry[1].get("em") or 0, entry[0]), reverse=True)
+        rows, page, last = paginate(matches, page, 8)
+        card = embed_card(section="Registro institucional", title="🗂️ Documentos registrados", colour=0x1F3A70,
+                          description=f"**Titular:** <@{owner}> • **Página {page + 1}/{last + 1}**")
+        lines = [f"**Personagem {keys[str(row['uid'])]}** • `{code}` • "
+                 f"{'Identidade funcional' if row.get('tipo') == 'funcional' else 'Porte RP'} • "
+                 f"{NAMES.get(document_status(row), 'Indisponível')}" for code, row in rows]
+        card.add_field(name="Cadastros", value="\n".join(lines) or "Nenhum documento encontrado.", inline=False)
+        view = OwnedView(interaction.user.id)
+
+        def button(label, callback):
+            item = discord.ui.Button(label=label)
+            item.callback = callback
+            view.add_item(item)
+
+        if page:
+            button("Anterior", lambda i: self.document_registry(i, owner, page - 1))
+        if page < last:
+            button("Próxima", lambda i: self.document_registry(i, owner, page + 1))
+        button("Escolher outro titular", self.lookup_documents)
+        await send_panel(interaction, card, view, edit=True)
 
     async def open_issue_form(self, interaction):
         if not in_roles(interaction, PERMIT_ROLES):

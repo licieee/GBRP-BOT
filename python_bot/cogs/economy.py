@@ -439,10 +439,12 @@ class Economy(commands.Cog):
             status = f"Vigente até {display_time(row['ate'])}" if is_active_warrant(row) else "Inativo"
             lines.append(f"**{text_value(row.get('numero', '—'))}** • {text_value(row.get('corporacao', '—'))} • {status}\n"
                          f"-# {text_value(row.get('periodoTexto', '—'))}")
-        card = self.hub.card(interaction, "Judiciário", "⚖️ Processos e autorizações", (
+        card = self.hub.card(interaction, "Judiciário", "⚖️ Judiciário RP | Autorizações bancárias", (
+            "Registre aqui **somente mandados já concedidos durante o RP**.\n"
             f"`{len(e['casos'])}` processos e decisões no histórico • `{len(warrants)}` autorizações\n\n"
+            "## Autorizações recentes\n"
             + ("\n".join(lines) or "Nenhuma autorização cadastrada.") + f"\n-# Página {page+1}/{last+1}"
-        ), roles=roles)
+        ), roles=roles, colour=0x524C70)
         if in_roles(interaction, JUDGES):
             card.button("Registrar mandado", self.warrant_form, style=SUCCESS, emoji="📝")
             card.button("Revogar mandado", self.revoke_form, style=DANGER, emoji="⛔")

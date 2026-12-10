@@ -3,13 +3,12 @@
 import discord
 
 from ..config import GUILD_ID
-from ..panel_ui import panel_intro
-from ..presentation import embed_card
+from ..panel_ui import visual_money
 from ..runtime_logging import interaction_failure
 from .rg import CharacterError
 
 PALETTE = {
-    "Banrisul RP": 0x0759A1, "Administração bancária": 0x244D86, "BVG": 0x12537C,
+    "Banrisul RP": 0x00569B, "Administração bancária": 0x244D86, "BVG": 0x12537C,
     "Empresas RP": 0x245A83, "Facções RP": 0x753B4A, "Cassino RP": 0xD4AF37,
 }
 SECONDARY = discord.ButtonStyle.secondary
@@ -24,19 +23,18 @@ def text_value(value, maximum=80):
 
 
 class BankCard(discord.ui.LayoutView):
-    def __init__(self, owner, section, title, body="", *, protocol=None, colour=None, guard=None, image=None):
+    def __init__(self, owner, section, title, body="", *, protocol=None, colour=None, guard=None, image=None,
+                 footer=None):
         super().__init__(timeout=420)
         self.owner = owner
         self.guard = guard
-        template = embed_card(section=section, title=title, colour=colour or PALETTE.get(section), protocol=protocol)
-        self.container = discord.ui.Container(accent_colour=template.colour)
+        self.container = discord.ui.Container(accent_colour=colour or PALETTE.get(section, 0x00569B))
         self.add_item(self.container)
         self.character_count = 0
-        self.add_text(f"# {template.title}")
-        label, _ = panel_intro(template.description)
-        self.add_text(label)
+        self.add_text(f"# {title}")
+        if protocol:
+            self.add_text(f"-# Protocolo • `{protocol}`")
         if body:
-            self.container.add_item(discord.ui.Separator())
             sections = body.split("\n\n## ", 5)
             self.add_text(sections[0])
             for section in sections[1:]:
@@ -44,34 +42,40 @@ class BankCard(discord.ui.LayoutView):
                 self.add_text(f"## {section}")
         if image:
             self.container.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(image)))
-        self.footer = discord.ui.TextDisplay(f"-# {template.footer.text}")
+        label = footer or ("Gramado Brasil Roleplay • Banrisul RP" if section in PALETTE
+                           else f"Gramado Brasil Roleplay • {section}")
+        self.footer = discord.ui.TextDisplay(f"-# {label}")
+        self.footer_divider = discord.ui.Separator()
+        self.container.add_item(self.footer_divider)
         self.container.add_item(self.footer)
         self.row = None
-        self.actions = None
+        self.has_controls = False
 
     def add_text(self, content):
+        content = visual_money(content)
         self.character_count += len(content)
         if self.character_count > 3800:
             raise ValueError("O cartão financeiro excede o limite de texto. Use paginação ou anexo.")
         self.container.add_item(discord.ui.TextDisplay(content))
 
     def add_controls(self, control, *, separate=False):
-        if self.actions is None:
-            self.action_group("Operações disponíveis")
         if separate or self.row is None or len(self.row.children) == 5:
             self.row = discord.ui.ActionRow()
-            self.actions.add_item(self.row)
+            self.container.remove_item(self.footer_divider)
+            self.container.remove_item(self.footer)
+            if not self.has_controls:
+                self.container.add_item(discord.ui.Separator())
+                self.has_controls = True
+            self.container.add_item(self.row)
+            self.container.add_item(self.footer_divider)
+            self.container.add_item(self.footer)
         self.row.add_item(control)
         if separate:
             self.row = None
         if self.total_children_count > 40:
             raise ValueError("O cartão financeiro excede o limite de componentes.")
 
-    def action_group(self, title):
-        if self.actions is None:
-            self.actions = discord.ui.Container(accent_colour=self.container.accent_colour)
-            self.add_item(self.actions)
-        self.actions.add_item(discord.ui.TextDisplay(f"### {title}"))
+    def new_row(self):
         self.row = None
 
     def button(self, label, action, *, emoji=None, style=SECONDARY, disabled=False):
@@ -109,6 +113,12 @@ class BankCard(discord.ui.LayoutView):
 
 
 async def present(interaction, card, *, file=None, edit=False):
+    if file:
+        card.container.remove_item(card.footer_divider)
+        card.container.remove_item(card.footer)
+        card.container.add_item(discord.ui.File(f"attachment://{file.filename}"))
+        card.container.add_item(card.footer_divider)
+        card.container.add_item(card.footer)
     options = dict(view=card, allowed_mentions=NO_MENTIONS)
     if interaction.response.is_done():
         if file:

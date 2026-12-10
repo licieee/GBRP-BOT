@@ -25,9 +25,10 @@ class PanelUITests(unittest.IsolatedAsyncioTestCase):
         controls.add_item(choice)
         layout = panel_layout(embed_card(section="Administração", title="Painel"), controls)
         self.assertTrue(layout.is_persistent())
-        content, actions = layout.children
-        self.assertIn("◆ ADMINISTRAÇÃO", content.children[1].content)
-        self.assertEqual(actions.children[0].content, "### Controles do painel")
+        content, = layout.children
+        self.assertEqual(content.children[0].content, "# Painel")
+        self.assertIsInstance(content.children[-2], discord.ui.Separator)
+        self.assertIsInstance(content.children[-3], discord.ui.ActionRow)
         select = next(item for item in layout.walk_children() if isinstance(item, discord.ui.Select))
         self.assertIsNot(select, choice)
         interaction = SimpleNamespace()
@@ -39,6 +40,20 @@ class PanelUITests(unittest.IsolatedAsyncioTestCase):
         error = RuntimeError()
         await layout.on_error(interaction, error, select)
         controls.on_error.assert_awaited_once_with(interaction, error, select)
+
+    def test_original_conversion_preserves_order_currency_and_media(self):
+        card = discord.Embed(title="Banrisul RP", description="Saldo **R$ 1.234,50**\n━━━━━━━━━━", colour=0x00569B)
+        card.add_field(name="Conta", value="`0001`", inline=True)
+        card.add_field(name="Multas", value="Nenhuma", inline=False)
+        card.set_image(url="https://example.org/banner.png")
+        card.set_footer(text="Área privada")
+        view = panel_layout(card)
+        container, = view.to_components()
+        self.assertEqual(container["accent_color"], 0x00569B)
+        self.assertEqual([part["type"] for part in container["components"]], [10, 10, 14, 10, 14, 10, 12, 14, 10])
+        self.assertEqual([part["content"] for part in container["components"] if part["type"] == 10],
+                         ["# Banrisul RP", "Saldo `R$ 1.234,50`", "**Conta** • `0001`",
+                          "## Multas\nNenhuma", "-# Área privada"])
 
     async def test_edit_upgrades_a_legacy_panel_and_uses_view_only_afterwards(self):
         for already_v2 in (False, True):

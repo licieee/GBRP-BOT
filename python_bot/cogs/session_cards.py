@@ -1,13 +1,14 @@
-"""Embeds for the /sessao test panel and its public announcements."""
+"""Embeds for the /sessao panel and its public announcements."""
 
 from datetime import datetime, timezone
 
-from ..config import DEVELOPER_ID, SSU_CHANNEL, VOTE_CHANNEL
+from ..config import SSU_CHANNEL, SSU_PING_ROLE, VOTE_CHANNEL
 from ..presentation import COMMUNITY, embed_card
 
-FOOTER = f"{COMMUNITY} • Sessão de teste"
+LEGACY_FOOTER = f"{COMMUNITY} • Sessão de teste"
+FOOTER = f"{COMMUNITY} • Sessão"
 BALLOT_EMOJIS = ("1️⃣", "2️⃣", "3️⃣")
-EMBED_VERSION = 2
+EMBED_VERSION = 3
 VOTING_BLUE = 0x2878E0
 OPEN_GREEN = 0x239C63
 CLOSED_RED = 0xD64351
@@ -30,12 +31,12 @@ def panel_card(current, *, logo=None):
     ballot = current["avisos"].get("votacao", {}).get("tipo")
     card = session_card(
         status, section="Operações de sessão", title="📡 Central da equipe",
-        description="> **Modo de teste**\n> Os avisos são publicados nos canais oficiais e mencionam apenas "
-                    f"<@{DEVELOPER_ID}>.", logo=logo,
+        description=f"> **Avisos da cidade**\n> O cargo <@&{SSU_PING_ROLE}> recebe uma notificação na abertura "
+                    "da votação e da sessão. O encerramento é publicado sem menções.", logo=logo,
     )
     card.add_field(name="Situação da cidade", value={
         "online": "🟢 **Sessão aberta**", "offline": "🔴 **Sessão fechada**",
-    }.get(status, "⚪ Aguardando o primeiro teste"))
+    }.get(status, "⚪ Aguardando o primeiro aviso"))
     if ballot == "votacao":
         total = len(current["votacao"]["votos"])
         vote_status = f"🔵 **Aberta** · {vote_count_label(total)}"

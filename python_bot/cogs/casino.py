@@ -262,12 +262,16 @@ class Casino(commands.Cog):
         a = e["contas"].get(uid)
         casino = casino_state(state)
         player = casino["jogadores"].get(uid, {})
+        games = "\n".join(f"**{label}** • {'Disponível' if casino['jogos'].get(kind, True) else 'Desativado'}"
+                          for kind, label in GAMES.items())
         card = BankCard(i.user.id, "Cassino RP", "🎰 Royal Casino Gramado", (
-            f"**Situação** {'Aberto' if casino['aberto'] else 'Fechado'} • **Pontos recreativos** `{player.get('pontos', 0)}`\n"
-            f"**Partidas** `{player.get('partidas', 0)}` • Limite de 20 partidas por dia\n\n"
-            "Partidas gratuitas com pontos recreativos separados do patrimônio Banrisul."
-            + ("\nAbra a conta do primeiro personagem para jogar." if not a else "")
-        ))
+            "-# Central de entretenimento • Gramado Brasil Roleplay\n\n"
+            f"## 💼 Minha conta\n**Situação** {'🟢 Aberto' if casino['aberto'] else '🔴 Fechado'}\n"
+            f"**Pontos recreativos** `{player.get('pontos', 0)}` • **Partidas realizadas** `{player.get('partidas', 0)}`"
+            + ("\nAbra a conta do primeiro personagem para jogar." if not a else "") +
+            f"\n\n## 🎮 Jogos\n{games}\n\n## 📋 Participação\n"
+            "Partidas gratuitas com pontos recreativos separados do patrimônio Banrisul. Limite de 20 partidas por dia."
+        ), footer="Royal Casino • Painel privado")
         if player.get("mao"):
             async def resume(j):
                 latest = casino_state(await self.store.read())["jogadores"].get(uid, {}).get("mao")
@@ -300,6 +304,7 @@ class Casino(commands.Cog):
                     await j.response.defer(thinking=True, ephemeral=True)
                     await run(j)
                 card.button(label, play, style=PRIMARY)
+        card.new_row()
         card.button("Histórico", self.history, emoji="📜")
 
         async def rules(j):
